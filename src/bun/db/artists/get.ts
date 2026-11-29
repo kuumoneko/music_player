@@ -57,7 +57,7 @@ export default function getArtistById(id: string, includeTracks: boolean = true)
   const placeholders = trackIds.map(() => '?').join(',');
 
   const trackRows = db.prepare(
-    `SELECT id, name, source, thumbnail, duration, releasedDate FROM tracks WHERE id IN (${placeholders}) ORDER BY releasedDate DESC`
+    `SELECT id, name, source, thumbnail, duration, releasedDate FROM tracks WHERE id IN (${placeholders}) ORDER BY releasedDate DESC, id ASC`
   ).all(...trackIds) as { id: string; name: string; source: MusicSource; thumbnail: string; duration: number | null; releasedDate: string | null }[];
 
   const taRows = db.prepare(

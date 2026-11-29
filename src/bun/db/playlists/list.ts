@@ -5,7 +5,7 @@ import getTracks from "../tracks/get.ts";
 const listStmt = db.prepare(`
   SELECT 
     p.id, p.name, p.source, p.thumbnail, p.duration,
-    json_group_array(pt.track_id ORDER BY pt.addedAt DESC) as track_ids_json
+    json_group_array(pt.track_id ORDER BY pt.position ASC, pt.addedAt ASC) as track_ids_json
   FROM playlists p
   LEFT JOIN playlist_tracks pt ON p.id = pt.playlist_id
   WHERE p.source = 'local'
@@ -33,8 +33,9 @@ export default function getAllPlaylists(): Playlist[] {
             ids: trackIds,
         };
         if (trackIds.length > 0) {
-            playlist.tracks = getTracks(trackIds);
-            playlist.ids = playlist.tracks.map(t => t.id);
+            const rowsById = new Map(getTracks(trackIds).map((t) => [t.id, t]));
+            playlist.tracks = trackIds.map((id) => rowsById.get(id)!).filter(Boolean);
+            playlist.ids = playlist.tracks.map((t) => t.id);
         }
         return playlist;
     });

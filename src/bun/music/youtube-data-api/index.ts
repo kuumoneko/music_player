@@ -912,7 +912,7 @@ export class YoutubeDataAPI {
 
         const results = await Promise.all(unique.map(id => this.fetchRecentTracks(id, 10)));
         const all = results.flat();
-        all.sort((a, b) => new Date(a.releasedDate).getTime() - new Date(b.releasedDate).getTime());
+        all.sort((a, b) => new Date(b.releasedDate).getTime() - new Date(a.releasedDate).getTime());
         return all;
     }
 

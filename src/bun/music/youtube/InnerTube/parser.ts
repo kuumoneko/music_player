@@ -294,5 +294,6 @@ export function itemToTrack(item: InnerPlaylistItem): Track {
         id: item.id,
         duration: item.duration * 1000,
         releasedDate: item.releasedDate ?? "",
+        index: item.position,
     };
 }

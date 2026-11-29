@@ -6,7 +6,7 @@ const getPlaylistStmt = db.prepare(`
   SELECT 
     p.id, p.name, p.source, p.thumbnail, p.duration, p.lastFetched, p.etag,
     -- Group all connected track IDs into a JSON array: '["id1", "id2"]'
-    json_group_array(pt.track_id ORDER BY pt.addedAt DESC) as track_ids_json
+    json_group_array(pt.track_id ORDER BY pt.position ASC, pt.addedAt ASC) as track_ids_json
   FROM playlists p
   LEFT JOIN playlist_tracks pt ON p.id = pt.playlist_id
   WHERE p.id = $id
@@ -53,8 +53,9 @@ export default function getPlaylist(id: string, includeTracks: boolean = true): 
     };
 
     if (includeTracks && trackIds.length > 0) {
-        playlist.tracks = getTracks(trackIds);
-        playlist.ids = playlist.tracks.map(t => t.id);
+        const rowsById = new Map(getTracks(trackIds).map((t) => [t.id, t]));
+        playlist.tracks = trackIds.map((id) => rowsById.get(id)!).filter(Boolean);
+        playlist.ids = playlist.tracks.map((t) => t.id);
     }
 
     return playlist;

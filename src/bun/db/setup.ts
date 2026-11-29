@@ -94,6 +94,12 @@ const commands = [
   `ALTER TABLE log ADD COLUMN source TEXT;`,
   `ALTER TABLE playlist_tracks ADD COLUMN position INTEGER;`,
   `ALTER TABLE playlist_tracks ADD COLUMN addedAt TEXT;`,
+  `UPDATE OR IGNORE playlist_tracks SET position = (
+    SELECT COUNT(*) FROM playlist_tracks pt2
+    WHERE pt2.playlist_id = playlist_tracks.playlist_id
+      AND pt2.rowid <= playlist_tracks.rowid
+  ) - 1
+  WHERE position IS NULL;`,
   `ALTER TABLE tracks ADD COLUMN deleted INTEGER;`,
   `ALTER TABLE playlists ADD COLUMN missingSince INTEGER;`,
 ];

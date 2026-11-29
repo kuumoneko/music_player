@@ -285,6 +285,7 @@ public sealed partial class PlayerBar : UserControl
         var accent = AccentBrush();
         var idle = IdleBrush();
         ShuffleIcon.Foreground = _shuffle != 0 ? accent : idle;
+        ShuffleDot.Visibility = _shuffle != 0 ? Visibility.Visible : Visibility.Collapsed;
         RepeatIcon.Glyph = _repeat == 1 ? "\uE8ED" : "\uE8EE";
         RepeatIcon.Foreground = _repeat != 0 ? accent : idle;
     }

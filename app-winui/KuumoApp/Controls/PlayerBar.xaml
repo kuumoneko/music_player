@@ -68,7 +68,12 @@
             Spacing="4"
             VerticalAlignment="Center">
             <Button x:Name="ShuffleButton" Click="OnShuffleClick" Style="{StaticResource IconButtonStyle}" ToolTipService.ToolTip="Shuffle" AutomationProperties.Name="Shuffle">
-                <FontIcon x:Name="ShuffleIcon" Glyph="&#xE8B1;" FontSize="14" />
+                <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <FontIcon x:Name="ShuffleIcon" Glyph="&#xE8B1;" FontSize="14" />
+                    <Ellipse x:Name="ShuffleDot" Fill="{ThemeResource AppAccentBrush}"
+                             Width="3" Height="3" Visibility="Collapsed"
+                             HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,-1"/>
+                </Grid>
             </Button>
             <Button x:Name="RepeatButton" Click="OnRepeatClick" Style="{StaticResource IconButtonStyle}" ToolTipService.ToolTip="Repeat" AutomationProperties.Name="Repeat">
                 <FontIcon x:Name="RepeatIcon" Glyph="&#xE8EE;" FontSize="14" />

@@ -500,6 +500,7 @@ public sealed partial class MiniPlayerWindow : Page
         var accent = AccentBrush();
         var idle = IdleBrush();
         ShuffleButton.Foreground = _shuffle != 0 ? accent : idle;
+        ShuffleDot.Visibility = _shuffle != 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateRepeatIcon()

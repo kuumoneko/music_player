@@ -53,8 +53,8 @@ export function clearPlaylistMissing(id: string): void {
 }
 
 const insertPlaylistTrackStmt = db.prepare(`
-  INSERT INTO playlist_tracks (playlist_id, track_id, addedAt) 
-  SELECT ?, id, ? FROM tracks WHERE id = ?;
+  INSERT INTO playlist_tracks (playlist_id, track_id, position, addedAt) 
+  SELECT ?, id, ?, datetime('now') FROM tracks WHERE id = ?;
 `);
 
 const writePlaylist = db.transaction((playlist: Playlist) => {
@@ -87,7 +87,7 @@ const writePlaylist = db.transaction((playlist: Playlist) => {
                 : (playlist.ids || []);
             clearPlaylistTracksStmt.run(playlist.id);
             for (let i = 0; i < trackIdsToSave.length; i++) {
-                insertPlaylistTrackStmt.run(playlist.id, playlist.addedAt?.[i] ?? null, trackIdsToSave[i]);
+                insertPlaylistTrackStmt.run(playlist.id, i, trackIdsToSave[i]);
             }
         }
     } catch (e) {
