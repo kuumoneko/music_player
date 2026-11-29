@@ -22,6 +22,11 @@ describe("isPermanentUnavailable", () => {
             "copyright",
             "disabled",
             "ERROR",
+            "LOGIN_REQUIRED",
+            "INTEGRATION_ONLY",
+            "SCHEDULED_VIDEO",
+            "CONTENT_CHECK_FAILED",
+            "Video unavailable. This video has been blocked by the uploader",
         ];
         for (const reason of permanent) {
             expect(isPermanentUnavailable(reason)).toBe(true);
