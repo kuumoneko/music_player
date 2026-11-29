@@ -7,6 +7,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 using WinRT.Interop;
 
@@ -18,13 +19,15 @@ public sealed partial class MiniPlayerWindow : Page
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly DispatcherQueueTimer _topmostTimer;
     private bool _isPlaying;
+    private int _shuffle;
+    private int _repeat;
     private bool _disposed = false;
     private bool _isVisible = false;
     private double _positionSeconds;
     private double _durationSeconds;
     private bool _initialStateLoaded = false;
 
-    private const int BaseWidth = 300;   // px @ 96 DPI
+    private const int BaseWidth = 360;   // px @ 96 DPI (300 + 2×26 buttons + 2×4 spacing)
     private const int BaseHeight = 38;   // px @ 96 DPI
     private const int BasePadX = 8;      // px @ 96 DPI
 
@@ -62,6 +65,7 @@ public sealed partial class MiniPlayerWindow : Page
         App.Services.Events.CurrentTrackChanged += OnCurrentTrackChanged;
         App.Services.Events.PlayerStateChanged += OnPlayerStateChanged;
         App.Services.Events.TimeUpdated += OnTimeUpdated;
+        App.Services.Events.SettingsChanged += OnSettingsChanged;
         App.Services.Rpc.Connected += OnRpcConnected;
 
         // The taskbar re-asserts its own topmost band when clicked or on shell restarts,
@@ -117,6 +121,8 @@ public sealed partial class MiniPlayerWindow : Page
             if (playingData != null)
             {
                 _isPlaying = playingData.IsPlaying;
+                _shuffle = playingData.Shuffle;
+                _repeat = playingData.Repeat;
                 _durationSeconds = playingData.Current.Duration / 1000.0;
                 _positionSeconds = playingData.Current.Time;
 
@@ -124,6 +130,8 @@ public sealed partial class MiniPlayerWindow : Page
                 {
                     UpdatePlayPauseButton();
                     UpdateTimeText();
+                    UpdateShuffleIcon();
+                    UpdateRepeatIcon();
                 });
             }
 
@@ -424,6 +432,7 @@ public sealed partial class MiniPlayerWindow : Page
         App.Services.Events.CurrentTrackChanged -= OnCurrentTrackChanged;
         App.Services.Events.PlayerStateChanged -= OnPlayerStateChanged;
         App.Services.Events.TimeUpdated -= OnTimeUpdated;
+        App.Services.Events.SettingsChanged -= OnSettingsChanged;
         App.Services.Rpc.Connected -= OnRpcConnected;
 
         try
@@ -457,6 +466,65 @@ public sealed partial class MiniPlayerWindow : Page
     {
         await App.Services.Api.NextAsync();
     }
+
+    private async void OnShuffleClick(object sender, RoutedEventArgs e)
+    {
+        if (!_isVisible) return;
+        _shuffle = _shuffle != 0 ? 0 : 1;
+        UpdateShuffleIcon();
+        await App.Services.Api.SetUserDataAsync("shuffle", _shuffle);
+    }
+
+    private async void OnRepeatClick(object sender, RoutedEventArgs e)
+    {
+        if (!_isVisible) return;
+        _repeat = (_repeat + 1) % 3;
+        UpdateRepeatIcon();
+        await App.Services.Api.SetUserDataAsync("repeat", _repeat);
+    }
+
+    private void OnSettingsChanged(SettingsChangedDto data)
+    {
+        if (!_isVisible) return;
+        _dispatcherQueue.TryEnqueue(() =>
+        {
+            _shuffle = data.Shuffle;
+            _repeat = data.Repeat;
+            UpdateShuffleIcon();
+            UpdateRepeatIcon();
+        });
+    }
+
+    private void UpdateShuffleIcon()
+    {
+        var accent = AccentBrush();
+        var idle = IdleBrush();
+        ShuffleButton.Foreground = _shuffle != 0 ? accent : idle;
+    }
+
+    private void UpdateRepeatIcon()
+    {
+        var accent = AccentBrush();
+        var idle = IdleBrush();
+        RepeatButton.Content = _repeat == 1 ? "\uE8ED" : "\uE8EE";
+        RepeatButton.Foreground = _repeat != 0 ? accent : idle;
+    }
+
+    private static Brush AccentBrush()
+    {
+        if (Application.Current.Resources.TryGetValue("AppAccentBrush", out var value) && value is Brush brush)
+        {
+            return brush;
+        }
+        return Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out var themeValue) && themeValue is Brush themeBrush
+            ? themeBrush
+            : new SolidColorBrush(Microsoft.UI.Colors.DodgerBlue);
+    }
+
+    private static Brush IdleBrush() =>
+        Application.Current.Resources.TryGetValue("TextFillColorSecondaryBrush", out var value) && value is Brush brush
+            ? brush
+            : new SolidColorBrush(Microsoft.UI.Colors.Gray);
 
     private void OnThumbTapped(object sender, TappedRoutedEventArgs e)
     {

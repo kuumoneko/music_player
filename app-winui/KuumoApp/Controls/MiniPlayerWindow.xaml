@@ -34,6 +34,10 @@
                         Padding="6,2" MinWidth="26" Height="24" AutomationProperties.Name="Play/Pause" Click="OnPlayPauseClick"/>
                 <Button x:Name="NextButton" Content="&#xE893;" FontFamily="Segoe MDL2 Assets" FontSize="12"
                         Padding="6,2" MinWidth="26" Height="24" AutomationProperties.Name="Next track" Click="OnNextClick"/>
+                <Button x:Name="ShuffleButton" Content="&#xE8B1;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                        Padding="6,2" MinWidth="26" Height="24" AutomationProperties.Name="Shuffle" Click="OnShuffleClick"/>
+                <Button x:Name="RepeatButton" Content="&#xE8EE;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                        Padding="6,2" MinWidth="26" Height="24" AutomationProperties.Name="Repeat" Click="OnRepeatClick"/>
             </StackPanel>
         </Grid>
     </Border>

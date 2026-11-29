@@ -68,7 +68,7 @@
             Spacing="4"
             VerticalAlignment="Center">
             <Button x:Name="ShuffleButton" Click="OnShuffleClick" Style="{StaticResource IconButtonStyle}" ToolTipService.ToolTip="Shuffle" AutomationProperties.Name="Shuffle">
-                <FontIcon x:Name="ShuffleIcon" Glyph="&#xE8A9;" FontSize="14" />
+                <FontIcon x:Name="ShuffleIcon" Glyph="&#xE8B1;" FontSize="14" />
             </Button>
             <Button x:Name="RepeatButton" Click="OnRepeatClick" Style="{StaticResource IconButtonStyle}" ToolTipService.ToolTip="Repeat" AutomationProperties.Name="Repeat">
                 <FontIcon x:Name="RepeatIcon" Glyph="&#xE8EE;" FontSize="14" />
