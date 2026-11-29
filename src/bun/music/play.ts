@@ -65,6 +65,7 @@ export default class Play extends EventEmitter {
     private recoveryTimer: NodeJS.Timeout | null = null;
     public recoveryToken: number = 0;
     public pendingSeekToken: number | null = null;
+    private recoveryGuardToken: number = 0;
     private lastAppliedLoadToken: number = 0;
 
     constructor(appPath: string) {
@@ -528,11 +529,13 @@ export default class Play extends EventEmitter {
     private async recoverPlayback(videoId: string, startPos: number, wasPlaying: boolean, firstError: string) {
         this.cancelRecovery("restarted");
         const token = ++this.recoveryToken;
+        // Capture a guard token so that a concurrent play() can invalidate this
+        // recovery before it does any I/O.
+        const guard = ++this.recoveryGuardToken;
         this.recoveryActive = true;
         const deadline = Date.now() + RECOVERY_WINDOW_MS;
         let attempt = 0;
         let lastError = firstError;
-        let permanent = false;
 
         while (this.recoveryToken === token && Date.now() < deadline) {
             const delayMs = RECOVERY_DELAYS[Math.min(attempt, RECOVERY_DELAYS.length - 1)];
@@ -549,14 +552,17 @@ export default class Play extends EventEmitter {
                 // are not wasted on guaranteed failures.
                 const remaining = Math.max(0, deadline - Date.now());
                 await waitForNetworkRestored({ timeoutMs: remaining });
+                if (this.recoveryGuardToken !== guard) return;
             } else {
                 await this.waitRecovery(delayMs);
+                if (this.recoveryGuardToken !== guard) return;
             }
             if (this.recoveryToken !== token) return;
 
             let url: string | null = null;
             try {
                 const result = await this.resolveYoutubeUrl?.(videoId);
+                if (this.recoveryGuardToken !== guard) return;
                 url = result?.url ?? null;
                 if (!url) lastError = result?.error || "resolve returned no url";
             } catch (e) {
@@ -566,7 +572,6 @@ export default class Play extends EventEmitter {
 
             if (!url) {
                 if (isPermanentUnavailable(lastError)) {
-                    permanent = true;
                     break;
                 }
                 continue;
@@ -599,7 +604,7 @@ export default class Play extends EventEmitter {
         this.recoveryActive = false;
         this.clearPendingRecovery();
         writeLogs([{ type: "error", message: `play: recovery exhausted for ${videoId}: ${lastError}` }]);
-        this.emit("track-error", { id: videoId, error: lastError, transient: !permanent });
+        this.emit("track-error", { id: videoId, error: lastError, transient: false });
     }
 
     /**
@@ -655,11 +660,14 @@ export default class Play extends EventEmitter {
 
     async play(urlOrPath: string, _title?: string, _thumbnail?: string) {
         this.cancelRecovery("play");
+        // Invalidate any in-flight recovery so it does not interfere with the
+        // fresh load we are about to start.
+        ++this.recoveryGuardToken;
         this.clearPendingRecovery();
         this.cancelFade();
         if (!this.symbols || !this.handle) {
             writeLogs([{ type: "error", message: `play: mpv not initialized, cannot play ${urlOrPath}` }]);
-            this.emit("track-error", _title || urlOrPath);
+            this.emit("track-error", { id: _title || urlOrPath, error: "mpv not initialized", transient: false });
             return;
         }
         this.playlistUrls = [urlOrPath];
@@ -677,7 +685,7 @@ export default class Play extends EventEmitter {
                 const reason = result?.error || "This video is unavailable";
                 const botHint = /bot/i.test(reason) ? " - paste your YouTube cookies in Settings" : "";
                 writeLogs([{ type: "error", message: `play: resolveUrl returned null for ${videoId}: ${reason}` }]);
-                this.emit("track-error", { id: videoId, error: `${reason}${botHint}` });
+                this.emit("track-error", { id: videoId, error: `${reason}${botHint}`, transient: false });
                 this.emit("loading", false);
                 return;
             }
@@ -687,7 +695,7 @@ export default class Play extends EventEmitter {
             const exists = await Bun.file(urlOrPath).exists();
             if (!exists) {
                 writeLogs([{ type: "error", message: `File not found: ${urlOrPath}` }]);
-                this.emit("track-error", _title || urlOrPath);
+                this.emit("track-error", { id: _title || urlOrPath, error: "File not found", transient: false });
                 return;
             }
         }

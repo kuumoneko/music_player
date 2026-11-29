@@ -32,6 +32,7 @@ public sealed partial class PlayerBar : UserControl
     private string _currentId = "";
     private string _currentArtistId = "";
     private readonly DispatcherQueueTimer _seekCommitTimer;
+    private readonly DispatcherQueueTimer _clearTrackTimer;
     private bool _windowVisible = true;
     // Matches the Slider's built-in thumb inset closely enough for markers.
     private const double SeekThumbInset = 12;
@@ -54,6 +55,15 @@ public sealed partial class PlayerBar : UserControl
                 _pendingSeekSeconds = -1;
                 ApplySeekTo(target);
             }
+        };
+        _clearTrackTimer = DispatcherQueue.CreateTimer();
+        _clearTrackTimer.Interval = TimeSpan.FromMilliseconds(500);
+        _clearTrackTimer.Tick += (_, _) =>
+        {
+            _clearTrackTimer.Stop();
+            _currentSource = "";
+            _currentId = "";
+            TrackTitle.Text = "Nothing playing";
         };
         if (App.Services?.Events != null)
         {
@@ -177,10 +187,20 @@ public sealed partial class PlayerBar : UserControl
 
     public void SetTrack(CurrentTrackChangedDto track)
     {
+        // When the backend sends an empty track (e.g. during a track-error), do NOT
+        // immediately wipe the UI.  Instead, debounce-clear after 500 ms so that a
+        // follow-up playStateChange confirming isPlaying==false can cancel it.
+        if (string.IsNullOrEmpty(track.Title) && string.IsNullOrEmpty(track.Id))
+        {
+            _clearTrackTimer.Stop();
+            _clearTrackTimer.Start();
+            return;
+        }
+
         _currentSource = track.Source ?? "";
         _currentId = track.Id ?? "";
         _currentArtistId = track.ArtistId ?? "";
-        TrackTitle.Text = string.IsNullOrEmpty(track.Title) ? "Nothing playing" : track.Title;
+        TrackTitle.Text = track.Title ?? "";
         TrackArtist.Text = track.Artist ?? "";
         _ = LoadThumbnailAsync(track.Thumbnail);
         // A-B repeat is scoped to one track; never carry markers across a change.
@@ -218,6 +238,12 @@ public sealed partial class PlayerBar : UserControl
     public void SetPlayerState(PlayerStateChangeDto data)
     {
         _isPlaying = data.IsPlaying;
+        // If playback is stopping, cancel the pending empty-track debounce so we
+        // don't wipe the display until the next real track arrives.
+        if (!_isPlaying)
+        {
+            _clearTrackTimer.Stop();
+        }
         SetLoading(data.IsLoading);
         UpdatePlayPauseIcon();
         SetDuration((int)data.Duration);

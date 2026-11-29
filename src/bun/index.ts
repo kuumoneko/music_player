@@ -1,7 +1,7 @@
 import { dirname, join, resolve } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 import { rmdir } from "node:fs/promises";
-import { MusicSource, MusicType, Repeat, type System, type Track } from "../shared/types.ts";
+import { MusicSource, MusicType, Repeat, type UserData, type System, type Track } from "../shared/types.ts";
 import { parseAppArgs } from "./lib/args.ts";
 import { RpcWsServer } from "./rpc/ws-server.ts";
 import { QueueManager } from "./queue/manager.ts";
@@ -310,25 +310,26 @@ player.player?.on("network-restored", (data: any) => {
 player.player?.on("track-error", (data: any) => {
 	const id = typeof data === "string" ? data : data.id;
 	const error = typeof data === "string" ? "not found" : data.error;
+	// Invalidate in-flight play intents so stale selections are discarded.
+	handlers?.incrementPlayIntentSeq();
 	// Transient outages (recovery window exhausted) must not erase history:
 	// the track itself is fine, the network is not.
 	const transient = typeof data !== "string" && data?.transient === true;
 	emitToFrontend("error", { message: `"${id}" is unavailable (${error}). Skipping to next.`, transient, id });
 	if (!transient) {
+		const saved = getUserData("currentPlaying") as UserData["currentPlaying"] | null;
 		writeUserData("currentPlaying", { source: MusicSource.Youtube, id: "", title: "", thumbnail: "", artist: "", artistId: "" });
-		emitToFrontend("currentTrackChanged", { source: "", id: "", title: "", thumbnail: "", artist: "", artistId: "" });
+		emitToFrontend("currentTrackChanged", { source: saved?.source ?? "", id: saved?.id ?? "", title: saved?.title ?? "", thumbnail: saved?.thumbnail ?? "", artist: saved?.artist ?? "", artistId: saved?.artistId ?? "" });
 		const playedTrack = getUserData("playedTrack") ?? [];
 		writeUserData("playedTrack", playedTrack.filter((t: string) => t !== id));
-	}
-	notifyHomeChanged();
-	if (!transient) {
 		discordRPC.instance?.clearMusic();
+		notifyHomeChanged();
+		if (typeof data !== "string" && isPermanentUnavailable(error)) {
+			markTracksDeleted([id]);
+		}
+		player.player?.next();
+		player.player?.getQueue();
 	}
-	if (!transient && typeof data !== "string" && isPermanentUnavailable(error)) {
-		markTracksDeleted([id]);
-	}
-	player.player?.next();
-	player.player?.getQueue();
 });
 
 player.player?.on("smtc-update", (data: unknown) => {

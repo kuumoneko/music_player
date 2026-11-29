@@ -1046,5 +1046,8 @@ export function createRpcHandlers(ctx: RpcContext) {
       ensurePopulated();
       emitToFrontend("local-files-changed", null);
     }),
+
+    // Invalidates in-flight play intents when a track error occurs during recovery.
+    incrementPlayIntentSeq: () => { ++playIntentSeq; },
   };
 }
