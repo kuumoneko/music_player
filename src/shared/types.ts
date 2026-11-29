@@ -225,7 +225,14 @@
             settingsChanged: { shuffle: Shuffle; repeat: Repeat; volume: number }
             /** A-B loop range for the current track; nulls clear it. */
             abLoopChanged: { a: number | null; b: number | null }
-            queueChanged: { playQueue: string[]; batchQueue: string[]; nextfrom: string; playedTrack: string[] }
+            queueChanged: {
+                manualQueue: string[];
+                upcoming: string[];
+                playQueue: string[];
+                batchQueue: string[];
+                nextfrom: string;
+                playedTrack: string[];
+            }
             error: { message: string; stack?: string; transient?: boolean; id?: string }
             /** Playback hit a transient failure and is being recovered. */
             "player-retrying": { id: string; attempt: number; error?: string; time?: number }
@@ -367,6 +374,7 @@ export interface UserData {
     isPlaying: boolean,
     isLoading: boolean,
     playQueue: string[],
+    manualQueue: string[],
     batchQueue: string[],
     folder: string,
     pin: string[],

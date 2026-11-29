@@ -157,7 +157,7 @@ public record SettingsChangedDto(int Shuffle, int Repeat, int Volume);
 
 public record AbLoopChangedDto(double? A, double? B);
 
-public record QueueChangedDto(string[] PlayQueue, string[] BatchQueue, string Nextfrom, string[] PlayedTrack);
+public record QueueChangedDto(string[] ManualQueue, string[] Upcoming, string[] PlayQueue, string[] BatchQueue, string Nextfrom, string[] PlayedTrack);
 
 public record ErrorDto(string Message, string? Stack = null);
 

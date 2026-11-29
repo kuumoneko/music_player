@@ -6,8 +6,9 @@ import DownloadController from "../controllers/download.ts";
 import HomeController, { HomeFeedController, clearHomeCaches, getHomeArtists, getHomePlaylists, getHomeTracks, getHomeNewTracks, notifyHomeChanged } from "../controllers/home.ts";
 import MusicController from "../controllers/music.ts";
 import formatArtists from "../../shared/utils/formatArtist.ts";
-import { SleepMode, Repeat, Track } from "../../shared/types.ts";
+import { SleepMode, Repeat, Track, Shuffle } from "../../shared/types.ts";
 import { MusicSource, MusicType, UserData } from "../../shared/types.ts";
+import { QueueManager } from "../queue/manager.ts";
 import {
   getAllLocalFiles,
   getLocalFileById,
@@ -29,7 +30,6 @@ import {
   getTracks,
   clearThumbnail,
 } from "../db/index.ts";
-import { YTB_TRACK_START } from "../../shared/constants.ts";
 import { getHash, resolveId, tracksToFront, clearHashes, ensurePopulated } from "../lib/hash.ts";
 import { isValidContextEntry } from "../lib/nextfrom.ts";
 import { recordPlayed } from "../lib/history.ts";
@@ -212,7 +212,133 @@ export function createRpcHandlers(ctx: RpcContext) {
   
   // Define missing functions that are referenced in the handler methods
   let playIntentSeq = 0;
-  
+  const queueManager = new QueueManager(player);
+
+  /**
+   * Play a track — used by the `play` RPC and (via `fromPrevious`) by `previous`.
+   * Drains Tier 1 ahead of the item, resolves metadata, writes state, rebuilds
+   * context cache, updates preload, then emits `currentTrackChanged` + `queueChanged`.
+   */
+  const playTrack = async (
+    { item, source, type, id }: { item: Track; source: MusicSource; type: string; id: string },
+    fromPrevious = false,
+  ) => {
+    // Capture the intent before any await so a newer selection can supersede this play.
+    const intent = ++playIntentSeq;
+
+    return await enqueuePlayerCommand("play", async () => {
+      writeLogs([{
+        type: "info",
+        message: JSON.stringify({ item, source, type, id })
+      }]);
+      const user = getUserDatas(["playQueue", "currentPlaying", "shuffle", "repeat", "playedTrack", "nextfrom"]) as UserData;
+      player.player?.setRepeat(false);
+
+      const trackSource = item?.source ?? source;
+
+      // Drain Tier 1: keep remainder after the matching entry, or clear if absent.
+      const manual = queueManager.getManualQueue();
+      const at = manual.findIndex((e) => e.endsWith(`:${item.id}`));
+      queueManager.setManualQueue(at === -1 ? [] : manual.slice(at + 1));
+      user.playQueue = queueManager.getManualQueue();
+
+      if (trackSource === MusicSource.Youtube) {
+        let tracks = await player.youtubeDataAPI.fetchTrack([item.id]);
+        if (intent !== playIntentSeq) return null;
+
+        let track = tracks?.[0];
+        if (!track) {
+          // Track deleted/private — clean pin + notify frontend
+          const pin = getUserData("pin") ?? [];
+          const key = `${source}:${MusicType.Track}:${item.id}`;
+          if (pin.includes(key)) {
+            writeUserData("pin", pin.filter((p: string) => p !== key));
+          }
+          emitToFrontend("trackUnavailable", { id: item.id, name: item.name });
+          return null;
+        }
+
+        if (!formatArtists(track.artist)) {
+          const refetched = await player.youtubeDataAPI.refetchTrack(item.id);
+          if (intent !== playIntentSeq) return null;
+          if (refetched) {
+            track = refetched;
+          }
+        }
+
+        if (intent !== playIntentSeq) return null;
+        user.currentPlaying = {
+          source: trackSource,
+          id: item.id,
+          title: track.name,
+          thumbnail: track.thumbnail,
+          artist: formatArtists(track.artist),
+          artistId: track.artist?.[0]?.id ?? "",
+        };
+        current.duration = track.duration;
+      } else if (trackSource === MusicSource.Local) {
+        const track = getLocalFileById(resolveId(item.id));
+        if (!track) return null;
+        if (intent !== playIntentSeq) return null;
+        user.currentPlaying = {
+          source: MusicSource.Local,
+          id: getHash(track.id),
+          title: track.name ?? "",
+          thumbnail: track.thumbnail ?? "",
+          artist: formatArtists(track.artist ?? [{ name: "", id: "" }]),
+          artistId: track.artist?.[0]?.id ?? "",
+        };
+        current.duration = track.duration ?? 0;
+        current.isLived = false;
+      }
+
+      if (intent !== playIntentSeq) return null;
+
+      user.nextfrom = isValidContextEntry(`${source}:${type}:${id}`) ? `${source}:${type}:${id}` : "";
+      writeLogs([{
+        type: "info",
+        message: `play: nextfrom="${user.nextfrom}" (input "${source}:${type}:${id}", item id="${item?.id}")`
+      }]);
+
+      current.time = 0;
+      user.repeat = user.repeat === Repeat.Disable ? Repeat.Disable : Repeat.All;
+
+      // Guard before ANY state mutation: a newer selection supersedes this play.
+      if (intent !== playIntentSeq) return null;
+      if (!fromPrevious) {
+        user.playedTrack = recordPlayed(user.currentPlaying.id);
+      } else {
+        user.playedTrack = (getUserData("playedTrack") ?? []) as string[];
+      }
+      writeUserDatas(user);
+      notifyHomeChanged();
+
+      await queueManager.rebuildContext(user.nextfrom, user.currentPlaying.id);
+      await queueManager.syncPreload();
+
+      // Last cheap guard before the side effects the user can observe.
+      if (intent !== playIntentSeq) return null;
+
+      emitToFrontend("currentTrackChanged", {
+        source: user.currentPlaying.source,
+        id: user.currentPlaying.id,
+        title: user.currentPlaying.title,
+        thumbnail: user.currentPlaying.thumbnail,
+        artist: user.currentPlaying.artist,
+        artistId: user.currentPlaying.artistId,
+      });
+      queueManager.emitQueue(emitToFrontend);
+      emitToFrontend("settingsChanged", {
+        shuffle: user.shuffle,
+        repeat: user.repeat,
+        volume: getUserData("volume"),
+      });
+      play();
+
+      return user.currentPlaying;
+    });
+  };
+
   let playerCommandChain: Promise<unknown> = Promise.resolve();
 
   function enqueuePlayerCommand<T>(label: string, fn: () => T | Promise<T>): Promise<T> {
@@ -446,11 +572,15 @@ export function createRpcHandlers(ctx: RpcContext) {
           });
         }
         if (key === "shuffle") {
+          const cur = getUserData("currentPlaying");
+          await queueManager.toggleShuffle(data === Shuffle.Enable, cur?.id ?? "");
+          await queueManager.syncPreload();
           emitToFrontend("settingsChanged", {
             shuffle: data,
             repeat: getUserData("repeat"),
             volume: getUserData("volume"),
           });
+          queueManager.emitQueue(emitToFrontend);
         }
         if (key === "equalizerBands") {
           const enabled = getUserData("equalizerEnabled") ?? true;
@@ -460,14 +590,13 @@ export function createRpcHandlers(ctx: RpcContext) {
           const bands = getUserData("equalizerBands") ?? [];
           player.player?.setEqualizer(data ? bands : []);
         }
+        if (key === "playQueue" || key === "manualQueue") {
+          queueManager.setManualQueue(Array.isArray(data) ? data.filter((e: string) => typeof e === "string" && e.split(":").length === 3) : []);
+          data = queueManager.getManualQueue();
+        }
         if (key === "playQueue" || key === "batchQueue" || key === "nextfrom") {
           player.player?.getQueue();
-          emitToFrontend("queueChanged", {
-            playQueue: getUserData("playQueue"),
-            batchQueue: getUserData("batchQueue"),
-            nextfrom: getUserData("nextfrom"),
-            playedTrack: getUserData("playedTrack"),
-          });
+          queueManager.emitQueue(emitToFrontend);
         }
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
@@ -488,127 +617,46 @@ export function createRpcHandlers(ctx: RpcContext) {
 
     next: withErrorLogEmit("next", async () => {
       playIntentSeq++;
+      const repeatOne = getUserData("repeat") === Repeat.One;
       await enqueuePlayerCommand("next", async () => {
+        // Repeat.One loops the file inside mpv; a manual Next must still advance.
+        if (repeatOne) player.player?.setRepeat(false);
         await player.player?.next();
+        if (repeatOne) player.player?.setRepeat(true);
       });
     }),
 
     previous: withErrorLogEmit("previous", async () => {
       playIntentSeq++;
+      const intent = playIntentSeq;
       await enqueuePlayerCommand("previous", async () => {
-        await player.player?.previous();
+        if (current.time > 3) {
+          await player.player?.seekTo(0);
+          return;
+        }
+        const played = (getUserData("playedTrack") ?? []) as string[];
+        if (played.length === 0) {
+          await player.player?.seekTo(0);
+          return;
+        }
+        const prevId = played[played.length - 1];
+        const cur = getUserData("currentPlaying");
+        if (cur?.id) {
+          queueManager.pushPrevious(`${cur.source}:${MusicType.Track}:${cur.id}`);
+        }
+        if (intent !== playIntentSeq) return;
+        writeUserData("playedTrack", played.slice(0, -1));
+        const row = getTracks([resolveId(prevId)])[0];
+        if (!row) return;
+        await playTrack(
+          { item: { id: prevId } as Track, source: row.source, type: MusicType.Track, id: prevId },
+          true,
+        );
+        await queueManager.syncPreload();
       });
     }),
 
-    play: async ({ item, source, type, id }: { item: Track; source: MusicSource; type: string; id: string }) => {
-      // Capture the intent before any await so a newer selection can supersede this play.
-      const intent = ++playIntentSeq;
-
-      return await enqueuePlayerCommand("play", async () => {
-        writeLogs([{
-          type: "info",
-          message: JSON.stringify({ item, source, type, id })
-        }]);
-        const user = getUserDatas(["playQueue", "currentPlaying", "shuffle", "repeat", "playedTrack", "nextfrom"]) as UserData;
-        user.playQueue = [];
-        player.player?.setRepeat(false);
-
-      const trackSource = item?.source ?? source;
-
-        if (trackSource === MusicSource.Youtube) {
-          let tracks = await player.youtubeDataAPI.fetchTrack([item.id]);
-          if (intent !== playIntentSeq) return null;
-
-        let track = tracks?.[0];
-        if (!track) {
-          // Track deleted/private — clean pin + notify frontend
-          const pin = getUserData("pin") ?? [];
-          const key = `${source}:${MusicType.Track}:${item.id}`;
-          if (pin.includes(key)) {
-            writeUserData("pin", pin.filter((p: string) => p !== key));
-          }
-          emitToFrontend("trackUnavailable", { id: item.id, name: item.name });
-          return null;
-        }
-
-          if (!formatArtists(track.artist)) {
-            const refetched = await player.youtubeDataAPI.refetchTrack(item.id);
-            if (intent !== playIntentSeq) return null;
-            if (refetched) {
-              track = refetched;
-            }
-          }
-
-          if (intent !== playIntentSeq) return null;
-          user.currentPlaying = {
-            source: trackSource,
-            id: item.id,
-            title: track.name,
-            thumbnail: track.thumbnail,
-            artist: formatArtists(track.artist),
-            artistId: track.artist?.[0]?.id ?? "",
-          };
-          current.duration = track.duration;
-        } else if (trackSource === MusicSource.Local) {
-          const track = getLocalFileById(resolveId(item.id));
-          if (!track) return null;
-          if (intent !== playIntentSeq) return null;
-          user.currentPlaying = {
-            source: MusicSource.Local,
-            id: getHash(track.id),
-            title: track.name ?? "",
-            thumbnail: track.thumbnail ?? "",
-            artist: formatArtists(track.artist ?? [{ name: "", id: "" }]),
-            artistId: track.artist?.[0]?.id ?? "",
-          };
-          current.duration = track.duration ?? 0;
-          current.isLived = false;
-        }
-
-        if (intent !== playIntentSeq) return null;
-
-      user.nextfrom = isValidContextEntry(`${source}:${type}:${id}`) ? `${source}:${type}:${id}` : "";
-      writeLogs([{
-        type: "info",
-        message: `play: nextfrom="${user.nextfrom}" (input "${source}:${type}:${id}", item id="${item?.id}")`
-      }]);
-
-      current.time = 0;
-      user.repeat = user.repeat === Repeat.Disable ? Repeat.Disable : Repeat.All;
-
-        // Guard before ANY state mutation: a newer selection supersedes this play.
-        if (intent !== playIntentSeq) return null;
-        user.playedTrack = recordPlayed(user.currentPlaying.id);
-        writeUserDatas(user);
-        notifyHomeChanged();
-        
-        // Last cheap guard before the side effects the user can observe.
-        if (intent !== playIntentSeq) return null;
-
-        emitToFrontend("currentTrackChanged", {
-          source: user.currentPlaying.source,
-          id: user.currentPlaying.id,
-          title: user.currentPlaying.title,
-          thumbnail: user.currentPlaying.thumbnail,
-          artist: user.currentPlaying.artist,
-          artistId: user.currentPlaying.artistId,
-        });
-        emitToFrontend("queueChanged", {
-          playQueue: user.playQueue,
-          batchQueue: getUserData("batchQueue"),
-          nextfrom: user.nextfrom,
-          playedTrack: user.playedTrack,
-        });
-        emitToFrontend("settingsChanged", {
-          shuffle: user.shuffle,
-          repeat: user.repeat,
-          volume: getUserData("volume"),
-        });
-        play();
-
-        return user.currentPlaying;
-      });
-    },
+    play: async (args: { item: Track; source: MusicSource; type: string; id: string }) => await playTrack(args),
 
     seekTo: withErrorLogEmit("seekTo", async (time: number) => {
       await enqueuePlayerCommand("seekTo", () => {
@@ -904,19 +952,18 @@ export function createRpcHandlers(ctx: RpcContext) {
     playNext: withRateLimit(
       withErrorLogEmit("playNext", async ({ track }: { track: Track }) => {
         playIntentSeq++;
-        await enqueuePlayerCommand("playNext", () => {
-          const id = resolveId(track.id);
-          const row = getTracks([id])[0];
-          const source = row?.source ?? track.source;
-          const url = (source === MusicSource.Youtube ? YTB_TRACK_START : "") + (row?.id ?? id);
-          player.player?.insertNext([{
-            url,
-            title: row?.name ?? track.name,
-            thumbnail: row?.thumbnail ?? track.thumbnail,
-          }]);
-          // Refill runs off the "queue" event, which also notifies the frontend.
-          player.player?.getQueue();
-          return true;
+        const id = resolveId(track.id);
+        const row = getTracks([id])[0];
+        const source = row?.source ?? track.source;
+        const entry = `${source}:${MusicType.Track}:${row?.id ?? id}`;
+        queueManager.playNext(entry);
+        queueManager.invalidateContextCache();
+        await enqueuePlayerCommand("playNext", async () => {
+          if (queueManager.getManualQueue()[0] === entry) {
+            // Tier 1 is authoritative: the preload slot follows its head.
+          }
+          await queueManager.syncPreload();
+          queueManager.emitQueue(emitToFrontend);
         });
       }),
       "playNext",

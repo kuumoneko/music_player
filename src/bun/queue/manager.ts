@@ -1,15 +1,28 @@
 import Player from "../music/index.ts";
-import { MusicSource, MusicType, Repeat, Shuffle, Track, UserData } from "../../shared/types.ts";
+import { MusicSource, MusicType, Shuffle, Track } from "../../shared/types.ts";
 import { YTB_TRACK_START } from "../../shared/constants.ts";
 import {
-  getAllLocalFiles,
   getTracks,
   getUserData,
-  getUserDatas,
   writeLogs,
   writeUserData,
 } from "../db/index.ts";
 import { resolveId } from "../lib/hash.ts";
+
+const MAX_CONTEXT_TRACKS = 500;
+const CONTEXT_PAGE_SIZE = 50;
+const CONTEXT_REFILL_THRESHOLD = 3;
+const CONTEXT_CACHE_TTL_MS = 10 * 60_000;
+
+interface PlaybackContextCache {
+  nextfrom: string;
+  orderedTracks: Track[];
+  indexById: Map<string, number>;
+  hydratedCount: number;
+  nextPageToken: string | null;
+  fetchedAt: number;
+  lastServedId: string;
+}
 
 function shuffleArray<T>(arr: T[]) {
   for (let i = arr.length - 1; i > 0; i--) {
@@ -23,6 +36,252 @@ export class QueueManager {
 
   constructor(player: Player) {
     this.player = player;
+  }
+
+  private manualQueue: string[] = [];
+  private contextCache: PlaybackContextCache | null = null;
+  private contextQueue: string[] = [];
+
+  /** Hydrate once from sqlite: `manualQueue` wins, legacy `playQueue` is the fallback. */
+  loadManualQueue() {
+    const stored = (getUserData("manualQueue") ?? getUserData("playQueue") ?? []) as string[];
+    this.manualQueue = stored.filter((e) => typeof e === "string" && e.split(":").length === 3);
+    this.persistManualQueue();
+  }
+
+  getManualQueue(): string[] {
+    return this.manualQueue;
+  }
+
+  private persistManualQueue() {
+    writeUserData("manualQueue", this.manualQueue);
+    writeUserData("playQueue", this.manualQueue);
+  }
+
+  /**
+   * Replace Tier 1 and persist. Used by play() resets and by the `playing`
+   * auto-consume path; never call this from shuffle/repeat code.
+   */
+  setManualQueue(entries: string[]) {
+    this.manualQueue = [...new Set(entries)];
+    this.persistManualQueue();
+  }
+
+  addToQueue(entry: string) {
+    if (this.manualQueue.includes(entry)) return;
+    this.manualQueue.push(entry);
+    this.persistManualQueue();
+  }
+
+  playNext(entry: string) {
+    this.manualQueue = [entry, ...this.manualQueue.filter((e) => e !== entry)];
+    this.persistManualQueue();
+  }
+
+  removeFromQueue(entry: string) {
+    const next = this.manualQueue.filter((e) => e !== entry);
+    if (next.length !== this.manualQueue.length) this.setManualQueue(next);
+  }
+
+  /** True when the entry describing `id` is at the head of Tier 1. */
+  consumeManual(id: string): boolean {
+    if (this.manualQueue.length === 0) return false;
+    if (!this.manualQueue[0].endsWith(`:${id}`)) return false;
+    this.manualQueue = this.manualQueue.slice(1);
+    this.persistManualQueue();
+    return true;
+  }
+
+  /** Previous-button return stack: current track goes to the front of Tier 1. */
+  pushPrevious(entry: string) {
+    this.manualQueue = [entry, ...this.manualQueue];
+    this.persistManualQueue();
+  }
+
+  /** `source:type:id` for a stored track id; null when the row is gone. */
+  entryForId(id: string): string | null {
+    if (id.includes(":")) return id;
+    const row = getTracks([resolveId(id)])[0];
+    if (!row) return null;
+    return `${row.source}:${MusicType.Track}:${row.id}`;
+  }
+
+  getContextQueue(): string[] {
+    return this.contextQueue;
+  }
+
+  /** Bounded snapshot for the `upcoming` half of `queueChanged`. */
+  getUpcoming(limit = 100): string[] {
+    return this.contextQueue.slice(0, limit);
+  }
+
+  /**
+   * Fetch (or refresh) the context for `nextfrom`. Ordering:
+   * playlist -> position ASC (API order), fallback addedAt ASC (oldest first);
+   * artist/uploads -> releasedDate DESC (newest first, already sorted upstream).
+   * Capped at MAX_CONTEXT_TRACKS; extra pages are hydrated lazily by 3.4.
+   */
+  async ensureContext(nextfrom: string, force = false): Promise<PlaybackContextCache | null> {
+    const now = Date.now();
+    if (!force && this.contextCache && this.contextCache.nextfrom === nextfrom &&
+        now - this.contextCache.fetchedAt < CONTEXT_CACHE_TTL_MS) {
+      return this.contextCache;
+    }
+    const [source, type, id] = nextfrom.split(":");
+    if (!source || !type || !id || type === MusicType.Track) {
+      this.contextCache = null;
+      return null;
+    }
+    const tracks = await this.fetchContextTracks(source, type, id);
+    if (tracks.length === 0) {
+      this.contextCache = null;
+      return null;
+    }
+    let ordered = [...tracks];
+    if (type === MusicType.Artist) {
+      ordered.sort((a, b) => (b.releasedDate ?? "").localeCompare(a.releasedDate ?? ""));
+    }
+    ordered = ordered.slice(0, MAX_CONTEXT_TRACKS);
+    const indexById = new Map<string, number>();
+    ordered.forEach((t, i) => { if (!indexById.has(t.id)) indexById.set(t.id, i); });
+    this.contextCache = {
+      nextfrom,
+      orderedTracks: ordered,
+      indexById,
+      hydratedCount: Math.min(CONTEXT_PAGE_SIZE, ordered.length),
+      nextPageToken: ordered.length > CONTEXT_PAGE_SIZE ? `hydrate:${CONTEXT_PAGE_SIZE}` : null,
+      fetchedAt: now,
+      lastServedId: "",
+    };
+    return this.contextCache;
+  }
+
+  invalidateContextCache(nextfrom?: string) {
+    if (!nextfrom || this.contextCache?.nextfrom === nextfrom) {
+      this.contextCache = null;
+      this.contextQueue = [];
+    }
+  }
+
+  /** Append the next page of `orderedTracks`; shuffles the page when shuffle is on. */
+  private hydratePage(shuffleIt: boolean): string[] {
+    const cache = this.contextCache;
+    if (!cache) return [];
+    const end = Math.min(cache.hydratedCount + CONTEXT_PAGE_SIZE, cache.orderedTracks.length);
+    if (cache.hydratedCount >= end) {
+      cache.nextPageToken = null;
+      return [];
+    }
+    const page = cache.orderedTracks.slice(cache.hydratedCount, end);
+    cache.hydratedCount = end;
+    cache.nextPageToken = end < cache.orderedTracks.length ? `hydrate:${end}` : null;
+    const entries = page
+      .map((t) => `${t.source ?? MusicSource.Youtube}:${MusicType.Track}:${t.id}`)
+      .filter((e) => !this.contextQueue.includes(e));
+    if (shuffleIt) shuffleArray(entries);
+    return entries;
+  }
+
+  /** Refill Tier 2 when it runs thin; cheap no-op while the window is healthy. */
+  async refillContext(emitToFrontend?: (message: string, payload: any) => void) {
+    const cache = this.contextCache;
+    if (!cache || this.manualQueue.length > 0) return;
+    if (this.contextQueue.length > CONTEXT_REFILL_THRESHOLD) return;
+    if (!cache.nextPageToken) return;
+    const added = this.hydratePage(getUserData("shuffle") === Shuffle.Enable);
+    if (added.length === 0) return;
+    this.contextQueue.push(...added);
+    if (emitToFrontend) this.emitQueue(emitToFrontend);
+  }
+
+  /**
+   * Rebuild ONLY `contextQueue` (never Tier 1) for the given context.
+   * Shuffle.Enable  -> Fisher-Yates over orderedTracks excluding `currentId`.
+   * Shuffle.Disable -> orderedTracks after `currentId`, in natural order.
+   * `excludeLastId` guarantees a repeat cycle does not restart on the same track.
+   */
+  async rebuildContext(
+    nextfrom: string,
+    currentId: string,
+    opts: { excludeLastId?: string } = {},
+  ): Promise<string[]> {
+    const cache = await this.ensureContext(nextfrom);
+    if (!cache) {
+      this.contextQueue = [];
+      return this.contextQueue;
+    }
+    const shuffled = getUserData("shuffle") === Shuffle.Enable;
+    const blocked = new Set([currentId, opts.excludeLastId ?? ""].filter(Boolean));
+    let ordered = cache.orderedTracks.filter((t) => !blocked.has(t.id));
+    if (shuffled) {
+      shuffleArray(ordered);
+    } else {
+      const start = cache.indexById.get(currentId);
+      ordered = start === undefined
+        ? ordered
+        : cache.orderedTracks.slice(start + 1).filter((t) => !blocked.has(t.id));
+    }
+    cache.hydratedCount = Math.min(CONTEXT_PAGE_SIZE, cache.orderedTracks.length);
+    cache.nextPageToken = ordered.length > cache.hydratedCount ? `hydrate:${cache.hydratedCount}` : null;
+    this.contextQueue = ordered
+      .slice(0, cache.hydratedCount)
+      .map((t) => `${t.source ?? MusicSource.Youtube}:${MusicType.Track}:${t.id}`);
+    return this.contextQueue;
+  }
+
+  /** Shuffle toggle path: RAM only, no network, no Tier 1 mutation. */
+  async toggleShuffle(enabled: boolean, currentId: string) {
+    if (this.manualQueue.length > 0) return;
+    const nextfrom = (getUserData("nextfrom") ?? "") as string;
+    if (!nextfrom) return;
+    if (!this.contextCache) {
+      await this.rebuildContext(nextfrom, currentId);
+      return;
+    }
+    const shuffled = enabled;
+    const rest = this.contextCache.orderedTracks.filter(
+      (t) => t.id !== currentId && t.id !== this.contextCache?.lastServedId,
+    );
+    if (shuffled) {
+      shuffleArray(rest);
+    } else {
+      const start = this.contextCache.indexById.get(currentId);
+      rest.sort((a, b) =>
+        (this.contextCache?.indexById.get(a.id) ?? (start ?? 0)) -
+        (this.contextCache?.indexById.get(b.id) ?? (start ?? 0)));
+    }
+    this.contextQueue = rest
+      .slice(0, Math.max(this.contextCache.hydratedCount, CONTEXT_PAGE_SIZE))
+      .map((t) => `${t.source ?? MusicSource.Youtube}:${MusicType.Track}:${t.id}`);
+  }
+
+  private buildPreload(): { url: string; title: string; thumbnail: string } | null {
+    const entry = this.manualQueue[0] ?? this.contextQueue[0];
+    if (!entry) return null;
+    const [source, , id] = entry.split(":");
+    const row = getTracks([resolveId(id)])[0];
+    if (!row) return null;
+    return {
+      url: (source === MusicSource.Youtube ? YTB_TRACK_START : "") + row.id,
+      title: row.name,
+      thumbnail: row.thumbnail,
+    };
+  }
+
+  /** Keep mpv at [current, optional preload]. Safe to call on every event. */
+  async syncPreload() {
+    await this.player.player?.setPreloadNext(this.buildPreload());
+  }
+
+  emitQueue(emitToFrontend: (message: string, payload: any) => void) {
+    emitToFrontend("queueChanged", {
+      manualQueue: this.manualQueue,
+      upcoming: this.getUpcoming(),
+      playQueue: this.manualQueue,
+      batchQueue: getUserData("batchQueue"),
+      nextfrom: getUserData("nextfrom"),
+      playedTrack: getUserData("playedTrack"),
+    });
   }
 
   private async fetchContextTracks(source: string, type: string, id: string): Promise<Track[]> {
@@ -46,178 +305,13 @@ export class QueueManager {
     emitToFrontend: (message: string, payload: any) => void,
   ) {
     if (!data || data.length === 0) return;
-
-    // Captured before the local/YouTube split below, so a mixed playlist still
-    // knows everything that is already waiting in mpv.
-    const pendingUrls = new Set(data.map((item) => item.filename));
-
-    let isYTB = false;
-    if (data[0].filename.includes(YTB_TRACK_START)) {
-      isYTB = true;
-      data = data.filter((item) => item.filename.includes(YTB_TRACK_START));
-    } else {
-      data = data.filter((item) => !item.filename.includes(YTB_TRACK_START));
+    const current = data.find((item) => item.playing)?.filename ?? data[0]?.filename ?? "";
+    const nextfrom = (getUserData("nextfrom") ?? "") as string;
+    if (!current || !nextfrom) return;
+    if (this.manualQueue.length === 0) {
+      await this.rebuildContext(nextfrom, current.split(YTB_TRACK_START)[1] ?? current);
     }
-
-    const currentTrack = data.splice(0, 1)[0]?.filename;
-    if (!currentTrack) return;
-
-    const ids = data.map((item) =>
-      isYTB ? item.filename.split(YTB_TRACK_START)[1] : item.filename,
-    );
-
-    const { nextfrom, playQueue, shuffle, repeat } = getUserDatas([
-      "nextfrom",
-      "playQueue",
-      "shuffle",
-      "repeat",
-    ]) as UserData;
-    const playQueueIds = playQueue.map((entry) => entry.split(":").slice(-1)[0]);
-    const nextFromQueue = ids.filter((item) => playQueueIds.includes(item));
-    let resultIds: string[] = [];
-
-    resultIds.push(...playQueueIds, ...nextFromQueue, ...ids);
-    resultIds = [...new Set(resultIds)];
-
-    if (resultIds.length < 20) {
-      let activeNextfrom = nextfrom;
-
-      if (playQueue.length === 0) {
-        const batchQueue = getUserData("batchQueue") ?? [];
-        if (batchQueue.length >= 2) {
-          const allTracks: Track[] = [];
-          for (const entry of batchQueue) {
-            const [bSource, bType, bId] = entry.split(":");
-            if (bSource === MusicSource.Youtube) {
-              const tracks = await this.fetchContextTracks(bSource, bType, bId);
-              if (tracks.length > 0) {
-                if (shuffle === Shuffle.Enable) {
-                  shuffleArray(tracks);
-                }
-                allTracks.push(...tracks);
-              }
-            }
-          }
-          if (allTracks.length > 0) {
-            activeNextfrom = batchQueue[batchQueue.length - 1];
-            resultIds.push(...allTracks.map((t) => t.id));
-            resultIds = [...new Set(resultIds)];
-          }
-          writeUserData("batchQueue", []);
-        } else if (batchQueue.length === 1) {
-          activeNextfrom = batchQueue[0];
-          writeUserData("batchQueue", []);
-        }
-        writeUserData("nextfrom", activeNextfrom);
-      }
-
-      const [source, type, id] = activeNextfrom.split(":");
-      if (type === MusicType.Track) {
-        // A lone track has no queue around it: only loop it (repeat-one) when
-        // the user actually chose Repeat.One. Otherwise let it end so the
-        // normal "ended" -> repeat wrap path decides what happens next.
-        this.player.player?.setRepeat(repeat === Repeat.One);
-        return;
-      }
-
-      if (source === MusicSource.Youtube) {
-        const tracks = await this.fetchContextTracks(source, type, id);
-
-        if (tracks?.length > 0) {
-          if (shuffle === Shuffle.Enable) {
-            shuffleArray(tracks);
-            resultIds.push(
-              ...tracks.slice(0, 25 - resultIds.length).map((item) => item.id),
-            );
-          } else {
-            let index = 0;
-            if (resultIds.length > 0) {
-              index = tracks.findIndex(
-                (item) => item.id === resultIds[resultIds.length - 1],
-              );
-            } else {
-              index = tracks.findIndex(
-                (item) =>
-                  item.id === currentTrack.split(YTB_TRACK_START)[1],
-              );
-            }
-            resultIds.push(
-              ...Array.from(
-                { length: 25 - resultIds.length + 1 },
-                (_, i) => tracks[(index + i) % tracks.length],
-              ).map((item) => item.id),
-            );
-          }
-        }
-      } else if (source === MusicSource.Local) {
-        const localFiles = getAllLocalFiles();
-        const otherTracks = localFiles.filter(
-          (localItem) => localItem.id !== currentTrack,
-        );
-
-        if (otherTracks.length > 0) {
-          if (shuffle === Shuffle.Enable) {
-            shuffleArray(otherTracks);
-            resultIds.push(
-              ...otherTracks
-                .slice(0, 25 - resultIds.length)
-                .map((item) => item.id),
-            );
-          } else {
-            const index = otherTracks.findIndex(
-              (item) => item.id === currentTrack,
-            );
-            resultIds.push(
-              ...Array.from(
-                { length: 25 - resultIds.length + 1 },
-                (_, i) => otherTracks[(index + i) % otherTracks.length],
-              ).map((item) => item.id),
-            );
-          }
-        } else {
-          this.player.player?.setRepeat(true);
-        }
-      }
-
-      writeUserData("nextfrom", activeNextfrom);
-      resultIds = [...new Set(resultIds)];
-      const resolvedIds = resultIds.map((rid) => resolveId(rid));
-      // getTracks has no ORDER BY, so it hands rows back in whatever order SQLite
-      // feels like - put them back in queue order before they reach mpv.
-      const rowsById = new Map(getTracks(resolvedIds).map((item) => [item.id, item]));
-      let result: { url: string; thumbnail: string; title: string }[] =
-        resolvedIds.flatMap((id) => {
-          const item = rowsById.get(id);
-          if (!item) return [];
-          return [{
-            url:
-              (item.source === MusicSource.Youtube ? YTB_TRACK_START : "") + item.id,
-            thumbnail: item.thumbnail,
-            title: item.name,
-          }];
-        });
-
-      // refillQueue runs on every queue event, and anything already sitting after
-      // the current track is still waiting to play - appending it again duplicated
-      // the queue (once per event, until the length guard tripped).
-      result = result.filter(
-        (item) => item.url !== currentTrack && !pendingUrls.has(item.url),
-      );
-
-      if (result.length > 0) {
-        await this.player.player?.addTracks(result);
-      }
-      const queueState = getUserDatas([
-        "playQueue",
-        "nextfrom",
-        "playedTrack",
-      ]) as UserData;
-      emitToFrontend("queueChanged", {
-        playQueue: queueState.playQueue,
-        batchQueue: getUserData("batchQueue"),
-        nextfrom: queueState.nextfrom,
-        playedTrack: queueState.playedTrack,
-      });
-    }
+    await this.syncPreload();
+    this.emitQueue(emitToFrontend);
   }
 }

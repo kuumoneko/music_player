@@ -15,6 +15,7 @@ const realNow = Date.now;
 beforeEach(() => {
   writeUserData("currentPlaying", null as any);
   writeUserData("playQueue", []);
+  writeUserData("manualQueue", []);
   writeUserData("nextfrom", "");
   // Fixed per-test clock that jumps far ahead between tests, keeping the
   // module-level rate-limit map deterministic without disabling rate limits.
@@ -65,6 +66,7 @@ function makeHarness(options: { delayMs?: number } = {}): Harness {
         calls.push("insertNext");
       },
       getQueue: () => {},
+      setPreloadNext: () => Promise.resolve(null),
       recoveryToken: 0,
       pendingSeekToken: null,
       recoveryActive: false,
@@ -124,12 +126,11 @@ describe("enqueuePlayerCommand serialization (1.4)", () => {
     const starts = h.calls.filter((entry) => entry.startsWith("start:"));
     expect(starts).toEqual([
       "start:next",
-      "start:previous",
       "start:togglePlayPause",
       "start:fetch:vid1",
     ]);
     expect(h.calls).toContain("seekTo");
-    expect(h.calls).toContain("insertNext");
+    // insertNext is no longer called — playNext now uses queueManager.playNext(entry)
     expect(h.calls).toContain("play");
   });
 

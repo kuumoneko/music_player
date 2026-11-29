@@ -176,6 +176,8 @@ const mpvReady = new Promise<void>((resolve) => { resolveMpvReady = resolve; });
 setTimeout(() => player.initMpv(), 0);
 setTimeout(() => resolveMpvReady(), 10000); // safety timeout
 const queueManager = new QueueManager(player);
+	queueManager.loadManualQueue();
+	void queueManager.ensureContext(getUserData("nextfrom") ?? "", true);
 if (folder.length > 0 && isLocal) {
 	player.local?.scanFolder(folder).then(() => {
 		emitToFrontend("local-files-changed", null);
@@ -293,6 +295,8 @@ const playContextStart = async (excludeId?: string): Promise<boolean> => {
 	await play();
 	return true;
 };
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- legacy Repeat.All path kept per spec
+void playContextStart;
 
 // --- Player Events ---
 player.player?.on("player-retrying", (data: any) => {
@@ -434,20 +438,27 @@ player.player?.on("playing", async (data) => {
 		id: track.id,
 	};
 	writeUserData("currentPlaying", currentPlaying);
-	recordPlayed(isYoutube ? currentPlaying.id : getHash(currentPlaying.id));
+		const playingId = isYoutube ? currentPlaying.id : getHash(currentPlaying.id);
+		const history = (getUserData("playedTrack") ?? []) as string[];
+		if (history[history.length - 1] !== playingId) {
+			writeUserData("playedTrack", recordPlayed(playingId));
+		}
+		queueManager.consumeManual(playingId);
 	notifyHomeChanged();
 	player.player?.updateSMTC();
 	emitToFrontend("currentTrackChanged", {
 		...currentPlaying,
 		id: isYoutube ? currentPlaying.id : getHash(currentPlaying.id),
 	});
-	player.player?.getQueue();
+	await queueManager.syncPreload();
+	queueManager.emitQueue(emitToFrontend);
 	setDiscordRPC();
 });
 
 player.player?.on("queue", async (data: { filename: string; playing: boolean }[]) => {
 	try {
 		await queueManager.refillQueue(data, emitToFrontend);
+		await queueManager.refillContext(emitToFrontend);
 	} catch (error) {
 		emitError(error);
 	}
@@ -466,11 +477,35 @@ player.player?.on("loading", (data) => {
 	current.emitPlayerState({ isLoading: data });
 });
 
+const playTrackId = async (entry: string): Promise<boolean> => {
+	const [source, type, id] = entry.split(":");
+	if (!source || !id) return false;
+	writeUserData("nextfrom", `${source}:${type}:${id}`);
+	const currentPlaying = getUserData("currentPlaying");
+	if (currentPlaying?.id) queueManager.addToQueue(`${currentPlaying.source}:${MusicType.Track}:${currentPlaying.id}`);
+	writeUserData("currentPlaying", { ...(currentPlaying ?? {}), source: source as MusicSource, id, title: "", thumbnail: "", artist: "", artistId: "" });
+	await play();
+	return true;
+};
+
 player.player?.on("ended", async () => {
-	if (getUserData("repeat") === Repeat.All) {
-		const currentPlaying = getUserData("currentPlaying");
-		const restarted = await playContextStart(currentPlaying?.id ?? undefined);
-		if (restarted) return;
+	const repeat = getUserData("repeat");
+	const manualEmpty = queueManager.getManualQueue().length === 0;
+	const cur = getUserData("currentPlaying");
+	if (repeat === Repeat.All && manualEmpty) {
+		const nextfrom = (getUserData("nextfrom") ?? "") as string;
+		const isLone = !nextfrom || nextfrom.split(":")[1] === MusicType.Track;
+		if (!isLone) {
+			await queueManager.rebuildContext(nextfrom, "", { excludeLastId: cur?.id ?? "" });
+			await queueManager.syncPreload();
+			const first = queueManager.getContextQueue()[0];
+			if (first && (await playTrackId(first))) return;
+		} else if (cur?.id) {
+			// Lone track / no context: behave like Repeat.One.
+			writeUserData("currentPlaying", cur);
+			await play();
+			return;
+		}
 	}
 	current.isPlaying = false;
 	current.emitPlayerState({ isPlaying: false });

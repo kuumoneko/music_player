@@ -731,6 +731,64 @@ export default class Play extends EventEmitter {
         this.emit("queue", result);
     }
 
+    /** URLs currently queued after the playing entry (0 or 1 with the preload model). */
+    preloadUrls(): string[] {
+        return this.playlistUrls.slice(this.playlistIndex + 1);
+    }
+
+    /**
+     * Drop every not-yet-played entry after the current one. `index 0` (the
+     * playing file) is never touched, so `loadToken`/`expectedLoadPath` stay valid.
+     */
+    private clearTail() {
+        const keep = Math.max(this.playlistIndex + 1, 0);
+        if (this.playlistUrls.length > keep) {
+            this.playlistUrls = this.playlistUrls.slice(0, keep);
+        }
+        if (!this.symbols || !this.handle) return;
+        const count = this.mpvNumber("playlist-count");
+        const pos = this.mpvNumber("playlist-pos");
+        if (count === null || pos === null) return;
+        for (let i = count - 1; i > pos; i--) {
+            this.symbols.mpv_command_string(this.handle, S(`playlist-remove ${i}`));
+        }
+        this.updateSMTC();
+    }
+
+    /**
+     * Replace the single preloaded next track. `null` keeps only the playing entry.
+     * Resolves YouTube URLs lazily; a resolution failure leaves no preload and lets
+     * the normal "ended" -> queue path refill instead of stalling playback.
+     */
+    async setPreloadNext(data: { url: string; title: string; thumbnail: string } | null) {
+        if (!this.symbols || !this.handle) return;
+        const current = this.playlistUrls[this.playlistIndex] ?? "";
+        this.clearTail();
+        if (!data || data.url === current) {
+            this.updateSMTC();
+            return;
+        }
+        const resolved = await this.resolveTracks([data]);
+        const slot = resolved[0];
+        if (!slot) {
+            this.updateSMTC();
+            return;
+        }
+        // A newer play() may have replaced the playlist while we resolved.
+        if (this.playlistUrls[this.playlistIndex] !== current) return;
+        this.playlistUrls.push(slot.original);
+        const ret = this.symbols.mpv_command_string(this.handle, S(`loadfile "${slot.url.replace(/\\/g, "/")}" append`));
+        if (ret < 0) {
+            this.playlistUrls.pop();
+            writeLogs([{ type: "error", message: `setPreloadNext: append failed: ${this.mpvError(ret)}` }]);
+        }
+        this.updateSMTC();
+    }
+
+    clearPreloadNext() {
+        this.clearTail();
+    }
+
     setRepeat(isRepeat: boolean) {
         this.isRepeat = isRepeat;
         this.symbols?.mpv_set_property_string(this.handle, S("loop-file"), S(isRepeat ? "inf" : "no"));
@@ -749,13 +807,14 @@ export default class Play extends EventEmitter {
     }
 
     async addTracks(datas: { url: string; title: string; thumbnail: string }[]) {
-        const resolved = await this.resolveTracks(datas);
-        this.trimPlaylistHead(resolved.length);
-        this.playlistUrls.push(...resolved.map(r => r.original));
-        for (const { url } of resolved) {
-            const ret = this.symbols?.mpv_command_string(this.handle, S(`loadfile "${url.replace(/\\/g, "/")}" append`));
-            if (ret !== undefined && ret < 0) writeLogs([{ type: "error", message: `mpv loadfile append failed: ${this.mpvError(ret)}` }]);
-        }
+        const next = datas[0];
+        if (!next) return;
+        const resolved = await this.resolveTracks([next]);
+        if (resolved.length === 0) return;
+        this.clearTail();
+        this.playlistUrls.push(resolved[0].original);
+        const ret = this.symbols?.mpv_command_string(this.handle, S(`loadfile "${resolved[0].url.replace(/\\/g, "/")}" append`));
+        if (ret !== undefined && ret < 0) writeLogs([{ type: "error", message: `mpv loadfile append failed: ${this.mpvError(ret)}` }]);
         this.updateSMTC();
     }
 
@@ -854,14 +913,21 @@ export default class Play extends EventEmitter {
         this.cancelRecovery("next");
         this.clearPendingRecovery();
         this.cancelFade();
+        if (this.isRepeat) {
+            this.setRepeat(false);
+            this.symbols?.mpv_set_property_string(this.handle, S("loop-file"), S("no"));
+        }
         const strPtr = this.symbols?.mpv_get_property_string(this.handle, S("volume"));
         const currentVolume = strPtr ? parseInt(new CString(strPtr).toString()) || 0 : 0;
         if (strPtr) this.symbols?.mpv_free(strPtr);
         await this.fadeVolume(currentVolume, 0, 450);
-        if (this.playlistIndex >= this.playlistUrls.length - 1 && this.playlistUrls.length > 1) {
-            // Queue exhausted — wrap to the first known track; the refill
-            // rebuilds the rest via the "queue" event.
-            await this.play(this.playlistUrls[0]);
+        if (this.playlistIndex >= this.playlistUrls.length - 1) {
+            // No preload slot left: the app decides what comes next (manual queue,
+            // context refill, or Repeat.All). Do not wrap to playlistUrls[0].
+            this.seekTo(0);
+            const savedVolume = getUserData("volume") ?? 50;
+            this.scheduleFade(0, savedVolume, 450, 50);
+            this.emit("queue-exhausted");
             return;
         }
         // Clear the expected-load path so handleFileLoaded doesn't treat the

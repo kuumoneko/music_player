@@ -49,6 +49,7 @@ function makeHarness(): Harness {
       setRepeat: () => {},
       insertNext: () => {},
       getQueue: () => {},
+      setPreloadNext: () => Promise.resolve(null),
       recoveryToken: 0,
       pendingSeekToken: null,
       recoveryActive: false,
