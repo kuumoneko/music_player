@@ -445,6 +445,9 @@ export interface UserData {
     recentSearches?: string[],
     windowSize?: { width: number, height: number, isMaximized: boolean },
     uiState?: { page: string }
+    /** Internal: backup of stale values cleared during startup validation. */
+    __stale_nextfrom_backup?: string;
+    __stale_batchQueue_backup?: unknown[];
 }
 
 export interface System {

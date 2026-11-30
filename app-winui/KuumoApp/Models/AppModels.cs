@@ -122,6 +122,22 @@ public record HomeFeedSectionDto(string Title, string Type, JsonElement[] Items,
 
 public record HomeFeedDto(HomeFeedSectionDto[] Sections);
 
+public record HomeFeedSectionUpdateDto(
+    string Key,
+    string Status,
+    HomeFeedSectionDto[] Sections,
+    string? Error,
+    long At,
+    int LoadVersion);
+
+public record HomeFeedSnapshotDto(
+    string Version,
+    Dictionary<string, HomeFeedSectionDto[]> Sections,
+    string[] Pending,
+    string[] Failed);
+
+public record HomeFeedSectionsResultDto(HomeFeedSectionUpdateDto[] Updates);
+
 public record PlayingDataDto(
     int Shuffle,
     int Repeat,

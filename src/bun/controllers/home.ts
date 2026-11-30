@@ -30,7 +30,7 @@ const HOME_FEED_SECTION_ORDER: HomeFeedSectionKey[] = [
     "recently_played", "pinned_artists", "pinned_playlists",
     "pinned_tracks", "browse", "pinned_new_tracks",
 ];
-const ALL_PROGRESSIVE_KEYS = HOME_FEED_SECTION_ORDER.filter(k => k !== "recently_played");
+const ALL_PROGRESSIVE_KEYS = HOME_FEED_SECTION_ORDER;
 
 // 30s TTL cache for getHomeData (RESTORED — prevents duplicate YouTube API calls).
 let homeDataCache: HomeData | null = null;
@@ -43,12 +43,16 @@ interface ProgressiveFeedState {
     status: Partial<Record<HomeFeedSectionKey, HomeFeedSectionStatus>>;
     errors: Partial<Record<HomeFeedSectionKey, string>>;
     jobs: Partial<Record<HomeFeedSectionKey, Promise<void>>>;
-    sharedUpdates?: HomeFeedSectionUpdate[];
+    /** Array of caller updates arrays; each caller pushes its own, job pushes to all. */
+    sharedUpdates: HomeFeedSectionUpdate[][];
     at: number;
+    /** Monotonic generation; incremented on notifyHomeChanged(). */
+    generation: number;
 }
 const progressiveFeeds = new Map<string, ProgressiveFeedState>();
 let emitSectionUpdate: ((u: HomeFeedSectionUpdate) => void) | null = null;
 let _currentLoadVersion = 0;
+let _homeFeedGeneration = 0;
 
 export function setHomeLoadVersion(v: number) {
     _currentLoadVersion = v;
@@ -69,14 +73,23 @@ function schedulePersist(pin: string[] | null, state: ProgressiveFeedState) {
     _persistTimer = setTimeout(() => {
         _persistTimer = null;
         if (_pendingPersist) {
-            persistProgressive(_pendingPersist.pin, _pendingPersist.state);
+            try {
+                persistProgressive(_pendingPersist.pin, _pendingPersist.state);
+            } catch (err) {
+                // Persist failure is non-fatal; log and continue so other sections
+                // can still complete. The next section finisher will retry.
+                const msg = err instanceof Error ? err.message : String(err);
+                console.error(`[home] persist failed: ${msg}`);
+            }
+            // Save the persisted state before clearing, in case _pendingPersist was
+            // overwritten by a newer section that finished while we were writing.
+            const persistedPending = _pendingPersist;
             _pendingPersist = null;
             _persistInFlight = false;
             // If another section finished while we were writing, re-queue immediately.
             if (_persistDirty) {
                 _persistDirty = false;
-                const next: { pin: string[] | null; state: ProgressiveFeedState } | undefined = (_pendingPersist as { pin: string[] | null; state: ProgressiveFeedState } | null) || undefined;
-                if (next) schedulePersist(next.pin, next.state);
+                if (persistedPending) schedulePersist(persistedPending.pin, persistedPending.state);
             }
         }
     }, _persistDebounceMs);
@@ -93,6 +106,7 @@ export function setHomeEmitSectionUpdate(fn: (u: HomeFeedSectionUpdate) => void)
 }
 
 export function notifyHomeChanged() {
+    _homeFeedGeneration++;
     progressiveFeeds.clear();
     homeDataCache = null;
     homeDataCachePin = null;
@@ -102,6 +116,7 @@ export function notifyHomeChanged() {
 }
 
 export function clearHomeCaches() {
+    _homeFeedGeneration++;
     progressiveFeeds.clear();
     homeDataCache = null;
     homeDataCachePin = null;
@@ -119,7 +134,7 @@ function readPersistedProgressive(pin: string[] | null): ProgressiveFeedState | 
     const status: Partial<Record<HomeFeedSectionKey, HomeFeedSectionStatus>> = {};
     for (const key of ALL_PROGRESSIVE_KEYS) status[key] = key in saved.sections ? "ready" : "pending";
     for (const key of saved.failed) status[key] = "error";
-    return { sections: saved.sections, status, errors: {}, jobs: {}, at: saved.at };
+    return { sections: saved.sections, status, errors: {}, jobs: {}, sharedUpdates: [], at: saved.at, generation: _homeFeedGeneration };
 }
 
 function persistProgressive(pin: string[] | null, state: ProgressiveFeedState) {
@@ -252,11 +267,21 @@ export function getHomeFeedSnapshot(pin: string[] | null): HomeFeedSnapshot {
 }
 
 export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Player, pin: string[] | null): Promise<{ updates: HomeFeedSectionUpdate[] }> {
+    // Early return for unauthenticated users — prevents sharing progressiveFeeds state.
+    if (!pin) {
+        const emptyUpdates: HomeFeedSectionUpdate[] = keys.map(k => ({
+            key: k, status: "ready", sections: [], at: Date.now(), loadVersion: _currentLoadVersion,
+        }));
+        return { updates: emptyUpdates };
+    }
+
     const key = pinKey(pin);
     let state = progressiveFeeds.get(key);
     if (!state) {
         const persisted = readPersistedProgressive(pin);
-        state = persisted ?? { sections: {}, status: {}, errors: {}, jobs: {}, at: Date.now() };
+        state = persisted ?? { sections: {}, status: {}, errors: {}, jobs: {}, sharedUpdates: [], at: Date.now(), generation: _homeFeedGeneration };
+        // Ensure sharedUpdates is always an array (persisted state may lack it).
+        if (!Array.isArray(state.sharedUpdates)) state.sharedUpdates = [];
         for (const k of ALL_PROGRESSIVE_KEYS) {
             if (!(k in state.status)) state.status[k] = "pending";
         }
@@ -272,11 +297,15 @@ export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Pl
             loadJobs[k] = (async () => {
                 try {
                     const section = await getRecentlyPlayedSection(player);
+                    // Guard: skip if notifyHomeChanged() invalidated this generation.
+                    if (state.generation !== _homeFeedGeneration) return;
                     const secs = section ? [section] : [];
                     const upd: HomeFeedSectionUpdate = { key: k, status: "ready", sections: secs, at: Date.now(), loadVersion: _currentLoadVersion };
                     updates.push(upd);
                     emitSectionUpdate?.(upd);
                 } catch (err) {
+                    // Guard: skip if notifyHomeChanged() invalidated this generation.
+                    if (state.generation !== _homeFeedGeneration) return;
                     const upd: HomeFeedSectionUpdate = { key: k, status: "error", sections: [], error: err instanceof Error ? err.message : String(err), at: Date.now(), loadVersion: _currentLoadVersion };
                     updates.push(upd);
                     emitSectionUpdate?.(upd);
@@ -286,72 +315,45 @@ export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Pl
             continue;
         }
         if (state.jobs[k]) {
-            // Already in-flight; share our updates array so the job pushes here.
-            const existingUpdates = state.sharedUpdates;
-            if (existingUpdates) {
-                loadJobs[k] = state.jobs[k];
-            } else {
-                state.sharedUpdates = updates;
-                loadJobs[k] = (async () => {
-                    try {
-                        let secs: HomeFeedSection[] = [];
-                        if (k === "browse") {
-                            secs = await loadBrowseSections(player);
-                        } else if (k === "pinned_artists" || k === "pinned_playlists" || k === "pinned_tracks" || k === "pinned_new_tracks") {
-                            const pinned = await loadPinnedSections(player, pin);
-                            secs = pinned[k] ?? [];
-                        }
-                        state.sections[k] = secs;
-                        state.status[k] = "ready";
-                        delete state.errors[k];
-                        state.at = Date.now();
-                        if (_persistInFlight) { _pendingPersist = { pin, state }; _persistDirty = true; } else schedulePersist(pin, state);
-                        const upd: HomeFeedSectionUpdate = { key: k, status: "ready", sections: secs, at: state.at, loadVersion: _currentLoadVersion };
-                        updates.push(upd);
-                        emitSectionUpdate?.(upd);
-                    } catch (err) {
-                        state.status[k] = "error";
-                        state.errors[k] = err instanceof Error ? err.message : String(err);
-                        state.at = Date.now();
-                        if (_persistInFlight) { _pendingPersist = { pin, state }; _persistDirty = true; } else schedulePersist(pin, state);
-                        const upd: HomeFeedSectionUpdate = { key: k, status: "error", sections: [], error: state.errors[k], at: state.at, loadVersion: _currentLoadVersion };
-                        updates.push(upd);
-                        emitSectionUpdate?.(upd);
-                    } finally {
-                        delete state.jobs[k];
-                        delete state.sharedUpdates;
-                    }
-                })();
-                state.jobs[k] = loadJobs[k];
-            }
+            // Already in-flight; register our updates array so the job pushes to us.
+            state.sharedUpdates.push(updates);
+            loadJobs[k] = state.jobs[k];
         } else {
+            // First caller for this key — initialize sharedUpdates and start the job.
+            state.sharedUpdates = [updates];
             loadJobs[k] = (async () => {
                 try {
-                    let sections: HomeFeedSection[] = [];
+                    let secs: HomeFeedSection[] = [];
                     if (k === "browse") {
-                        sections = await loadBrowseSections(player);
+                        secs = await loadBrowseSections(player);
                     } else if (k === "pinned_artists" || k === "pinned_playlists" || k === "pinned_tracks" || k === "pinned_new_tracks") {
                         const pinned = await loadPinnedSections(player, pin);
-                        sections = pinned[k] ?? [];
+                        secs = pinned[k] ?? [];
                     }
-                    state.sections[k] = sections;
+                    // Guard: skip if notifyHomeChanged() invalidated this generation.
+                    if (state.generation !== _homeFeedGeneration) return;
+                    state.sections[k] = secs;
                     state.status[k] = "ready";
                     delete state.errors[k];
                     state.at = Date.now();
                     if (_persistInFlight) { _pendingPersist = { pin, state }; _persistDirty = true; } else schedulePersist(pin, state);
-                    const upd: HomeFeedSectionUpdate = { key: k, status: "ready", sections, at: state.at, loadVersion: _currentLoadVersion };
-                    updates.push(upd);
+                    const upd: HomeFeedSectionUpdate = { key: k, status: "ready", sections: secs, at: state.at, loadVersion: _currentLoadVersion };
+                    // Push to all caller arrays.
+                    for (const arr of state.sharedUpdates) arr.push(upd);
                     emitSectionUpdate?.(upd);
                 } catch (err) {
+                    // Guard: skip if notifyHomeChanged() invalidated this generation.
+                    if (state.generation !== _homeFeedGeneration) return;
                     state.status[k] = "error";
                     state.errors[k] = err instanceof Error ? err.message : String(err);
                     state.at = Date.now();
                     if (_persistInFlight) { _pendingPersist = { pin, state }; _persistDirty = true; } else schedulePersist(pin, state);
                     const upd: HomeFeedSectionUpdate = { key: k, status: "error", sections: [], error: state.errors[k], at: state.at, loadVersion: _currentLoadVersion };
-                    updates.push(upd);
+                    for (const arr of state.sharedUpdates) arr.push(upd);
                     emitSectionUpdate?.(upd);
                 } finally {
                     delete state.jobs[k];
+                    state.sharedUpdates = [];
                 }
             })();
             state.jobs[k] = loadJobs[k];

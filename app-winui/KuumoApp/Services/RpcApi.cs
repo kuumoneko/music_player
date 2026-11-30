@@ -63,6 +63,9 @@ public sealed class RpcApi
         => Call<SearchResultDto?>("searchMore", new { type, source, query, continuation });
     public Task<HomeDataDto?> GetHomeDataAsync() => Call<HomeDataDto?>("getHomeData");
     public Task<HomeFeedDto?> GetHomeFeedAsync() => Call<HomeFeedDto?>("getHomeFeed");
+    public Task<HomeFeedSnapshotDto?> GetHomeFeedSnapshotAsync() => Call<HomeFeedSnapshotDto?>("getHomeFeedSnapshot");
+    public Task<HomeFeedSectionsResultDto?> GetHomeFeedSectionsAsync(string[] keys, int loadVersion = 0)
+        => Call<HomeFeedSectionsResultDto?>("getHomeFeedSections", new { keys, loadVersion });
     public Task<TrackDto[]?> GetLocalfileAsync() => Call<TrackDto[]?>("getLocalfile");
     public Task<JsonElement?[]?> GetQueueDataAsync(string[] ids) => Call<JsonElement?[]?>("getQueueData", ids);
     public Task AddToBatchQueueAsync(string source, string type, string id)

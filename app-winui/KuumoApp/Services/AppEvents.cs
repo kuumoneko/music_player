@@ -21,6 +21,7 @@ public sealed class AppEvents
     public event Action<ShowMessageDto>? MessageReceived;
     public event Action<GoogleAuthStateDto>? GoogleAuthStateChanged;
     public event Action<string>? DataChanged;
+    public event Action<HomeFeedSectionUpdateDto>? HomeFeedSectionUpdated;
     public event Action? OpenApp;
     public event Action? AppExit;
     public event Action? TrackUnavailable;
@@ -78,6 +79,9 @@ public sealed class AppEvents
                 break;
             case "googleAuthState":
                 Raise(GoogleAuthStateChanged, () => data.Deserialize<GoogleAuthStateDto>(RpcClient.Json));
+                break;
+            case "homeFeedSection":
+                Raise(HomeFeedSectionUpdated, () => data.Deserialize<HomeFeedSectionUpdateDto>(RpcClient.Json));
                 break;
             case "dataChanged":
                 if (DataChanged is not null)
