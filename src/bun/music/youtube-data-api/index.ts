@@ -195,7 +195,7 @@ export class YoutubeDataAPI {
         }
 
         if (useAuth) {
-            if (!this.googleAuth?.hasValidToken) {
+            if (this.googleAuth?.shouldRefresh) {
                 const refreshed = this.googleAuth ? await this.googleAuth.tryRefresh() : false;
                 if (!refreshed) {
                     writeLogs([{ type: "error", message: `DataAPI ${endpoint}: no valid OAuth token` }]);
@@ -243,6 +243,8 @@ export class YoutubeDataAPI {
                         const retryJson = await retryRes.json();
                         if (retryRes.ok) return { data: retryJson as T, etag: retryJson?.etag ?? retryRes.headers.get("etag") ?? undefined };
                     }
+                    const reason = this.googleAuth?.authState.reason ?? "expired";
+                    return { data: null, error: reason === "revoked" ? "Session revoked — sign in again" : err, status: res.status };
                 }
                 return { data: null, error: err, status: res.status };
             }

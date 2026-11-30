@@ -351,10 +351,13 @@ export interface GoogleTokens {
     token_type: string;
 }
 
+export type GoogleAuthReason = "expired" | "revoked" | "manual";
+
 export interface GoogleAuthState {
     isSignedIn: boolean;
     email?: string;
     expiresAt?: number;
+    reason?: GoogleAuthReason;
 }
 
 export interface UserData {

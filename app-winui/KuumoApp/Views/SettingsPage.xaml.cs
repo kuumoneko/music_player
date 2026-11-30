@@ -42,9 +42,24 @@ public sealed partial class SettingsPage : Page
         App.Services.Events.GoogleAuthStateChanged -= OnGoogleAuthStateChanged;
     }
 
+    private static string FormatGoogleStatus(GoogleAuthStateDto state)
+    {
+        if (state.IsSignedIn)
+        {
+            return $"Signed in as {state.Email}";
+        }
+        return state.Reason switch
+        {
+            "revoked" => "Access revoked — sign in again",
+            "expired" => "Session expired — sign in again",
+            "manual" => "Signed out",
+            _ => state.HasOAuth ? "Not signed in" : "Sign-in failed",
+        };
+    }
+
     private void OnGoogleAuthStateChanged(GoogleAuthStateDto state)
     {
-        GoogleText.Text = state.IsSignedIn ? $"Signed in as {state.Email}" : "Sign-in failed";
+        GoogleText.Text = FormatGoogleStatus(state);
         UpdateGoogleAuthUi(state.IsSignedIn);
     }
 
@@ -104,14 +119,7 @@ public sealed partial class SettingsPage : Page
                 if (google is { HasOAuth: true })
                 {
                     GoogleSection.Visibility = Visibility.Visible;
-                    if (google.IsSignedIn)
-                    {
-                        GoogleText.Text = $"Signed in as {google.Email}";
-                    }
-                    else
-                    {
-                        GoogleText.Text = "Not signed in";
-                    }
+                    GoogleText.Text = FormatGoogleStatus(google);
                     UpdateGoogleAuthUi(google.IsSignedIn);
                 }
                 else

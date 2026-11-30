@@ -1000,14 +1000,17 @@ export function createRpcHandlers(ctx: RpcContext) {
       if (!player.googleAuth.hasCredentials) {
         return { success: false };
       }
+      player.googleAuth.clearFailureReason();
       const servers: ReturnType<typeof Bun.serve>[] = [];
       let callbackPort = 0;
-      const emitAuthState = (ok: boolean) => {
+      const emitAuthState = (ok: boolean, reason?: "expired" | "revoked" | "manual") => {
         const state = player.googleAuth.authState;
         emitToFrontend("googleAuthState", {
           isSignedIn: ok,
+          hasOAuth: state.hasOAuth,
           email: ok ? state.email : null,
           expiresAt: ok ? state.expiresAt : null,
+          reason: ok ? undefined : (reason ?? state.reason),
         });
       };
       let timeout: ReturnType<typeof setTimeout> | null = null;
@@ -1041,36 +1044,55 @@ export function createRpcHandlers(ctx: RpcContext) {
         }
         return new Response("Not Found", { status: 404 });
       };
-      const server = Bun.serve({
-        hostname: "127.0.0.1",
-        port: 0,
-        fetch: handleCallback,
-      });
-      servers.push(server);
-      callbackPort = server.port!;
-      console.log(callbackPort);
-      timeout = setTimeout(() => {
-        closeServers();
-        emitAuthState(false);
-      }, 300_000);
+      let ipv4Error = "";
+      try {
+        servers.push(Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handleCallback }));
+        callbackPort = servers[0].port!;
+      } catch (e) {
+        ipv4Error = e instanceof Error ? e.message : String(e);
+      }
+      if (callbackPort > 0) {
+        timeout = setTimeout(() => {
+          closeServers();
+          emitAuthState(false, "expired");
+        }, 300_000);
+      }
 
       // localhost resolves to ::1 too; listen on both loopback stacks so the
       // browser's IPv6-first connection to localhost isn't refused.
-      try {
-        servers.push(Bun.serve({
-          hostname: "::1",
-          port: callbackPort,
-          fetch: handleCallback,
-        }));
-      } catch {
-        // IPv6 loopback unavailable — IPv4-only still works on most setups
+      if (callbackPort > 0) {
+        try {
+          servers.push(Bun.serve({
+            hostname: "::1",
+            port: callbackPort,
+            fetch: handleCallback,
+          }));
+        } catch (e) {
+          writeLogs([{ type: "info", message: `OAuth IPv6 loopback unavailable: ${e instanceof Error ? e.message : String(e)}` }]);
+        }
       }
+
+      if (callbackPort === 0) {
+        closeServers();
+        emitAuthState(false, "expired");
+        writeLogs([{ type: "error", message: `OAuth loopback bind failed: ${ipv4Error || "unknown"}` }]);
+        return { success: false, error: "Could not start local OAuth callback server" };
+      }
+
       const authUrl = await player.googleAuth.getAuthUrl(callbackPort);
       return { success: true, authUrl, port: callbackPort };
     }),
 
     signOut: withErrorLogEmit("signOut", async () => {
       player.googleAuth.signOut();
+      const state = player.googleAuth.authState;
+      emitToFrontend("googleAuthState", {
+        isSignedIn: false,
+        hasOAuth: state.hasOAuth,
+        email: null,
+        expiresAt: null,
+        reason: "manual",
+      });
       player.youtubeDataAPI.invalidateUserResources(true);
       emitToFrontend("dataChanged", { key: "userPlaylists" });
       emitToFrontend("dataChanged", { key: "userSubscriptions" });

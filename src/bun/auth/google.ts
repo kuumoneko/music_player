@@ -1,6 +1,6 @@
 import { getSystemData, getUserData, writeSystemData, writeUserData, writeLogs } from "../db/index.ts";
 import { encryptCredential, decryptCredential, isEncrypted } from "../lib/crypto.ts";
-import type { GoogleTokens } from "../../shared/types.ts";
+import type { GoogleTokens, GoogleAuthReason } from "../../shared/types.ts";
 
 const YT_OAUTH_BASE = "https://accounts.google.com/o/oauth2/v2/auth";
 const YT_TOKEN_BASE = "https://oauth2.googleapis.com/token";
@@ -12,6 +12,7 @@ const SCOPES = [
 ];
 
 const PKCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+const EXPIRY_BUFFER_MS = 300_000;
 
 function randomString(length: number): string {
     const bytes = crypto.getRandomValues(new Uint8Array(length));
@@ -36,6 +37,7 @@ export class GoogleAuth {
     private clientSecret: string = "";
     private tokens: GoogleTokens | null = null;
     private pendingVerifier: string | null = null;
+    private lastFailureReason: GoogleAuthReason | null = null;
 
     async loadCredentials() {
         const { googleClientId, googleClientSecret } = getSystemData();
@@ -77,15 +79,20 @@ export class GoogleAuth {
     }
 
     get hasValidToken(): boolean {
-        return this.hasTokens && (this.tokens!.expiry_date > Date.now() + 300_000);
+        return this.hasTokens && this.tokens!.expiry_date > Date.now() + EXPIRY_BUFFER_MS;
+    }
+
+    get shouldRefresh(): boolean {
+        return this.hasTokens && !this.hasValidToken;
     }
 
     get authState() {
         return {
             isSignedIn: this.hasValidToken,
             hasOAuth: this.hasCredentials,
-            email: getUserData("googleUserEmail") as string | undefined,
+            email: (getUserData("googleUserEmail") as string | null) ?? undefined,
             expiresAt: this.tokens?.expiry_date,
+            reason: this.lastFailureReason ?? undefined,
         };
     }
 
@@ -96,7 +103,7 @@ export class GoogleAuth {
     async init() {
         await this.loadCredentials();
         await this.loadTokens();
-        if (this.tokens && !this.hasValidToken) {
+        if (this.tokens && this.shouldRefresh && this.lastFailureReason !== "revoked") {
             await this.tryRefresh();
         }
     }
@@ -173,24 +180,36 @@ export class GoogleAuth {
             });
             const data = await res.json();
             if (!res.ok) {
-                writeLogs([{ type: "error", message: `Google OAuth refresh failed: ${data.error_description ?? data.error ?? res.status}` }]);
+                const code = typeof data.error === "string" ? data.error : "";
+                const reason: GoogleAuthReason = code === "invalid_grant" ? "revoked" : "expired";
+                this.lastFailureReason = reason;
+                writeLogs([{ type: "error", message: `Google OAuth refresh failed (${reason}): ${data.error_description ?? data.error ?? res.status}` }]);
+                if (reason === "revoked") this.signOut("revoked");
                 return false;
             }
             this.tokens.access_token = data.access_token;
             this.tokens.expiry_date = Date.now() + (data.expires_in * 1000);
             if (data.scope) this.tokens.scope = data.scope;
+            if (data.refresh_token) this.tokens.refresh_token = data.refresh_token;
+            this.lastFailureReason = null;
             this.persistTokens();
             return true;
         } catch (e) {
+            this.lastFailureReason = "expired";
             writeLogs([{ type: "error", message: `Google OAuth refresh error: ${e}` }]);
             return false;
         }
     }
 
-    signOut() {
+    signOut(reason: GoogleAuthReason = "manual") {
+        this.lastFailureReason = reason;
         this.tokens = null;
         writeUserData("googleOAuthTokens", null as any);
         writeUserData("googleUserEmail", null as any);
+    }
+
+    clearFailureReason(): void {
+        this.lastFailureReason = null;
     }
 
     async saveCredentials(clientId: string, clientSecret: string = "") {

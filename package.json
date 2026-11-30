@@ -10,7 +10,7 @@
         "release": "bun ./scripts/release.ts",
         "encrypt-credentials": "bun ./scripts/encrypt-credentials.ts",
         "typecheck:bun": "bunx tsc --noEmit",
-        "typecheck:dotnet": "dotnet build app-winui/KuumoApp/KuumoApp.csproj -m --no-restore -c Debug /p:GenerateAppxPackageOnBuild=false /p:WindowsAppSDKSelfContained=false -clp:ErrorsOnly -nologo",
+	"typecheck:dotnet": "dotnet build app-winui/KuumoApp/KuumoApp.csproj /m:2 --no-restore -c Debug /p:GenerateAppxPackageOnBuild=false /p:WindowsAppSDKSelfContained=false /p:UseSharedCompilation=false -clp:ErrorsOnly -nologo",
         "typecheck": "bun run typecheck:bun && bun run typecheck:dotnet",
         "test": "bun test tests/unit",
         "test:integration": "bun tests/manual/refresh-artist.ts",
