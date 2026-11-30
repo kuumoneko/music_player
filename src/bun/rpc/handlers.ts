@@ -168,6 +168,17 @@ export function isUiVisible() { return uiVisible; }
 
 let downloadInFlight = false;
 
+/**
+ * Rate-limit coalescing: deduplicates identical-arg calls within RATE_LIMIT_MS.
+ * If the underlying fn throws, the rejection is cached and re-thrown to all
+ * concurrent callers with the same key. This is safe because all callers in
+ * practice wrap the fn with withErrorLogEmit which catches errors and returns
+ * null (so the cached promise resolves to null, not rejects).
+ *
+ * For fn that throw synchronously without withErrorLogEmit (e.g. downloadMusic),
+ * a single error will cause all concurrent callers to fail. This is acceptable
+ * because those callers are expected to retry independently.
+ */
 function withRateLimit<T extends (...args: any[]) => any>(fn: T, name: string): T {
   const results = new Map<string, { at: number; value: Promise<unknown> }>();
   return ((...args: any[]) => {
