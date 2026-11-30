@@ -1076,7 +1076,7 @@ export function createRpcHandlers(ctx: RpcContext) {
         closeServers();
         emitAuthState(false, "expired");
         writeLogs([{ type: "error", message: `OAuth loopback bind failed: ${ipv4Error || "unknown"}` }]);
-        return { success: false, error: "Could not start local OAuth callback server" };
+        return { success: false, error: `Could not start local OAuth callback server: ${ipv4Error || "unknown"}` };
       }
 
       const authUrl = await player.googleAuth.getAuthUrl(callbackPort);

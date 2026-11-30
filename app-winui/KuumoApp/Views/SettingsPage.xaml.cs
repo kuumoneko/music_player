@@ -499,7 +499,9 @@ public sealed partial class SettingsPage : Page
             }
             else
             {
-                GoogleText.Text = "Sign-in unavailable - no Client ID configured";
+                GoogleText.Text = string.IsNullOrEmpty(result?.Error)
+                    ? "Sign-in unavailable - no Client ID configured"
+                    : $"Sign-in unavailable - {result.Error}";
             }
         }
         catch (Exception ex)

@@ -102,6 +102,7 @@ const commands = [
   WHERE position IS NULL;`,
   `ALTER TABLE tracks ADD COLUMN deleted INTEGER;`,
   `ALTER TABLE playlists ADD COLUMN missingSince INTEGER;`,
+  `ALTER TABLE playlists ADD COLUMN itemCount INTEGER;`,
 ];
 for (const sql of commands) {
   try { db.run(sql); } catch (e) {
@@ -115,6 +116,18 @@ for (const sql of commands) {
     } catch { }
   }
 }
+// Backfill cached itemCount for local playlists created before the column
+// existed (or with a NULL value). Restricted to 'local' because YouTube
+// playlists may legitimately hold an API-reported count larger than the
+// locally cached tracks; leaving those NULL preserves the UI fallback.
+try {
+  db.run(`
+    UPDATE playlists
+    SET itemCount = (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = playlists.id)
+    WHERE source = 'local' AND itemCount IS NULL;
+  `);
+} catch { }
+
 db.run(`PRAGMA cache_size = -2000;`);
 db.run("PRAGMA shrink_memory;");
 db.run("PRAGMA journal_mode = WAL;");

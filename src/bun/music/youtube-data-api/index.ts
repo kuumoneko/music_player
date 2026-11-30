@@ -514,13 +514,14 @@ export class YoutubeDataAPI {
             }
 
             if (isHomeData) {
-                if (cached) {
+                if (cached && cached.itemCount != null) {
                     return {
                         source: MusicSource.Youtube,
                         name: cached.name,
                         id: cached.id,
                         thumbnail: cached.thumbnail,
                         duration: 0,
+                        itemCount: cached.itemCount,
                         tracks: [],
                     } as Playlist;
                 }
@@ -532,11 +533,11 @@ export class YoutubeDataAPI {
                         writePlaylist(inner);
                         return inner;
                     }
-                    return { source: MusicSource.Youtube, name: "", id, thumbnail: "", duration: 0, tracks: [] };
+                    return { source: MusicSource.Youtube, name: "", id, thumbnail: "", duration: 0, tracks: [], itemCount: undefined };
                 }
 
                 const { data, error } = await this.fetch<any>("playlists", { part: "snippet,contentDetails", id });
-                if (error || !data?.items?.[0]) return { source: MusicSource.Youtube, name: "", id, thumbnail: "", duration: 0, tracks: [] };
+                if (error || !data?.items?.[0]) return { source: MusicSource.Youtube, name: "", id, thumbnail: "", duration: 0, tracks: [], itemCount: undefined };
                 const p = data.items[0];
                 const pl: Playlist = {
                     source: MusicSource.Youtube,
@@ -544,7 +545,7 @@ export class YoutubeDataAPI {
                     id,
                     thumbnail: pickThumbnail(p.snippet?.thumbnails),
                     duration: 0,
-                    itemCount: p.contentDetails?.itemCount,
+                    itemCount: (() => { const v = p.contentDetails?.itemCount; return v != null && Number.isFinite(Number(v)) ? Number(v) : undefined; })(),
                     tracks: [],
                 };
                 writePlaylist(pl);
@@ -573,7 +574,7 @@ export class YoutubeDataAPI {
                 writePlaylist(inner);
                 return inner;
             }
-            return { source: MusicSource.Youtube, name: existing?.name ?? "", id, thumbnail: existing?.thumbnail ?? "", duration: 0, ids: [], tracks: [] };
+            return { source: MusicSource.Youtube, name: existing?.name ?? "", id, thumbnail: existing?.thumbnail ?? "", duration: 0, ids: [], tracks: [], itemCount: existing?.itemCount };
         }
 
         const allTracks: Track[] = [];
@@ -617,6 +618,7 @@ export class YoutubeDataAPI {
                     ids: existing?.ids ?? [],
                     addedAt: existing?.addedAt ?? [],
                     tracks,
+                    itemCount: existing?.itemCount,
                     etag: existing?.etag,
                 } as Playlist;
             }
@@ -666,15 +668,18 @@ export class YoutubeDataAPI {
                 ids: existing.ids,
                 addedAt: existing.addedAt ?? [],
                 tracks,
+                itemCount: existing.itemCount,
                 etag: existing.etag,
             } as Playlist;
         }
 
         const { data: plData, error: plError } = await this.fetch<any>("playlists", { part: "snippet,contentDetails", id });
+        let itemCount: number | undefined;
         if (!plError && plData?.items?.[0]) {
             const p = plData.items[0];
             plName = p.snippet?.title ?? "";
             plThumbnail = pickThumbnail(p.snippet?.thumbnails);
+            { const raw = p.contentDetails?.itemCount; itemCount = raw != null && Number.isFinite(Number(raw)) ? Number(raw) : undefined; }
         }
 
         const trackIds = allTracks.map(t => t.id);
@@ -722,6 +727,7 @@ export class YoutubeDataAPI {
             ids: trackIds,
             addedAt: allAddedAt,
             tracks: ordered,
+            itemCount,
             etag: playlistEtag,
         };
 
@@ -779,6 +785,7 @@ export class YoutubeDataAPI {
                 thumbnail,
                 duration: tracks.reduce((s, t) => s + (t.duration ?? 0), 0),
                 ids: tracks.map(t => t.id),
+                itemCount: tracks.length,
                 tracks,
             }
             : null;
@@ -1016,7 +1023,7 @@ export class YoutubeDataAPI {
             thumbnail: pickThumbnail(p.snippet?.thumbnails),
             duration: 0,
             ids: [],
-            itemCount: p.contentDetails?.itemCount,
+            itemCount: (() => { const v = p.contentDetails?.itemCount; return v != null && Number.isFinite(Number(v)) ? Number(v) : undefined; })(),
         }));
         return { data: playlists, etag };
     }
@@ -1049,7 +1056,7 @@ export class YoutubeDataAPI {
                     thumbnail: pickThumbnail(p.snippet?.thumbnails),
                     duration: 0,
                     ids: [],
-                    itemCount: p.contentDetails?.itemCount,
+                    itemCount: (() => { const v = p.contentDetails?.itemCount; return v != null && Number.isFinite(Number(v)) ? Number(v) : undefined; })(),
                 });
             }
 

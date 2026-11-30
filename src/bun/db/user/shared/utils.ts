@@ -8,7 +8,7 @@ export enum KeyType {
 export function getUserValueType(key: string): KeyType {
     if (['repeat', 'shuffle', 'volume'].includes(key)) return KeyType.Number;
     if (['QuitOnClose', 'closeToTray', 'isPlaying', 'isLoading'].includes(key)) return KeyType.Boolean;
-    if (['folder'].includes(key)) return KeyType.String;
+    if (['folder', 'homeFeedSectionsVersion'].includes(key)) return KeyType.String;
     return KeyType.JSON;
 }
 

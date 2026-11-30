@@ -141,7 +141,7 @@ public record UiStateDto(string Page);
 
 public record GoogleAuthStateDto(bool IsSignedIn, bool HasOAuth = true, string? Email = null, long? ExpiresAt = null, string? Reason = null);
 
-public record SignInResultDto(bool Success, string? AuthUrl = null, int? Port = null);
+public record SignInResultDto(bool Success, string? AuthUrl = null, int? Port = null, string? Error = null);
 
 public record EqualizerBandDto(int Freq, int Gain);
 

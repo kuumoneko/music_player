@@ -13,6 +13,7 @@ const SCOPES = [
 
 const PKCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 const EXPIRY_BUFFER_MS = 300_000;
+const GOOGLE_FAILURE_REASON_KEY = "googleAuthFailureReason";
 
 function randomString(length: number): string {
     const bytes = crypto.getRandomValues(new Uint8Array(length));
@@ -52,9 +53,7 @@ export class GoogleAuth {
         const stored = getUserData("googleOAuthTokens") as GoogleTokens | null | undefined;
         if (!stored) {
             this.tokens = null;
-            return;
-        }
-        if (typeof stored === "string" && isEncrypted(stored)) {
+        } else if (typeof stored === "string" && isEncrypted(stored)) {
             const plain = await decryptCredential(stored);
             if (plain) {
                 try {
@@ -67,6 +66,13 @@ export class GoogleAuth {
             }
         } else {
             this.tokens = stored;
+        }
+        // Restore persisted failure reason so revoked/expired state survives restarts.
+        const reason = getUserData(GOOGLE_FAILURE_REASON_KEY) as GoogleAuthReason | null | undefined;
+        if (reason && ["expired", "revoked", "manual"].includes(reason)) {
+            this.lastFailureReason = reason;
+        } else {
+            this.lastFailureReason = null;
         }
     }
 
@@ -183,6 +189,7 @@ export class GoogleAuth {
                 const code = typeof data.error === "string" ? data.error : "";
                 const reason: GoogleAuthReason = code === "invalid_grant" ? "revoked" : "expired";
                 this.lastFailureReason = reason;
+                this.persistFailureReason();
                 writeLogs([{ type: "error", message: `Google OAuth refresh failed (${reason}): ${data.error_description ?? data.error ?? res.status}` }]);
                 if (reason === "revoked") this.signOut("revoked");
                 return false;
@@ -192,10 +199,12 @@ export class GoogleAuth {
             if (data.scope) this.tokens.scope = data.scope;
             if (data.refresh_token) this.tokens.refresh_token = data.refresh_token;
             this.lastFailureReason = null;
+            this.persistFailureReason();
             this.persistTokens();
             return true;
         } catch (e) {
             this.lastFailureReason = "expired";
+            this.persistFailureReason();
             writeLogs([{ type: "error", message: `Google OAuth refresh error: ${e}` }]);
             return false;
         }
@@ -203,6 +212,7 @@ export class GoogleAuth {
 
     signOut(reason: GoogleAuthReason = "manual") {
         this.lastFailureReason = reason;
+        this.persistFailureReason();
         this.tokens = null;
         writeUserData("googleOAuthTokens", null as any);
         writeUserData("googleUserEmail", null as any);
@@ -210,6 +220,15 @@ export class GoogleAuth {
 
     clearFailureReason(): void {
         this.lastFailureReason = null;
+        this.persistFailureReason();
+    }
+
+    private persistFailureReason(): void {
+        if (this.lastFailureReason) {
+            writeUserData(GOOGLE_FAILURE_REASON_KEY, this.lastFailureReason);
+        } else {
+            writeUserData(GOOGLE_FAILURE_REASON_KEY, null as any);
+        }
     }
 
     async saveCredentials(clientId: string, clientSecret: string = "") {

@@ -10,7 +10,14 @@ const insertTrackStmt = db.prepare(`
   WHERE NOT EXISTS (SELECT 1 FROM playlist_tracks WHERE playlist_id = $playlist_id AND track_id = $track_id)
 `);
 
+const updateItemCountStmt = db.prepare(`
+    UPDATE playlists SET itemCount = COALESCE(itemCount, 0) + 1 WHERE id = $playlist_id;
+`);
+
 export default function addTrackToPlaylist(playlistId: string, track: Track): void {
     writeTracks([track]);
-    insertTrackStmt.run({ $playlist_id: playlistId, $track_id: track.id });
+    const res = insertTrackStmt.run({ $playlist_id: playlistId, $track_id: track.id });
+    if (res.changes > 0) {
+        updateItemCountStmt.run({ $playlist_id: playlistId });
+    }
 }

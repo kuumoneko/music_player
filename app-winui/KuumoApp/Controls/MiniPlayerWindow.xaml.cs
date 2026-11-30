@@ -217,14 +217,7 @@ public sealed partial class MiniPlayerWindow : Page
         PlayPauseButton.Content = _isPlaying ? "\xE769" : "\xE768";
     }
 
-    private static string FormatTime(int ms)
-    {
-        var total = Math.Max(0, ms / 1000);
-        var h = total / 3600;
-        var m = total % 3600 / 60;
-        var s = total % 60;
-        return h > 0 ? $"{h}:{m:00}:{s:00}" : $"{m}:{s:00}";
-    }
+    private static string FormatTime(int ms) => TimeFormat.FormatDuration(ms);
 
     public void Show()
     {

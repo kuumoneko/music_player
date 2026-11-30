@@ -4,14 +4,15 @@ import writeTracks from "../tracks/write.ts";
 import writeLogs from "../log/write.ts";
 
 const upsertPlaylistStmt = db.prepare(`
-  INSERT INTO playlists (id, name, source, thumbnail, duration, lastFetched, etag)
-  VALUES ($id, $name, $source, $thumbnail, $duration, $lastFetched, $etag)
+  INSERT INTO playlists (id, name, source, thumbnail, duration, lastFetched, etag, itemCount)
+  VALUES ($id, $name, $source, $thumbnail, $duration, $lastFetched, $etag, $itemCount)
   ON CONFLICT(id) DO UPDATE SET 
     name = excluded.name,
     thumbnail = excluded.thumbnail,
     duration = excluded.duration,
     lastFetched = excluded.lastFetched,
-    etag = COALESCE(excluded.etag, playlists.etag);
+    etag = COALESCE(excluded.etag, playlists.etag),
+    itemCount = COALESCE(excluded.itemCount, playlists.itemCount);
 `);
 
 const clearPlaylistTracksStmt = db.prepare(`DELETE FROM playlist_tracks WHERE playlist_id = ?;`);
@@ -77,7 +78,8 @@ const writePlaylist = db.transaction((playlist: Playlist) => {
         $thumbnail: playlist.thumbnail,
         $duration: playlist.duration || 0,
         $lastFetched: Date.now(),
-        $etag: playlist.etag ?? null
+        $etag: playlist.etag ?? null,
+        $itemCount: playlist.itemCount ?? null
     });
 
     try {

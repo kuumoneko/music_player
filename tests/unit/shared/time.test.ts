@@ -1,5 +1,32 @@
 import { describe, expect, test } from "bun:test";
-import iso8601DurationToMilliseconds from "../../../src/shared/time.ts";
+import iso8601DurationToMilliseconds, { formatDuration } from "../../../src/shared/time.ts";
+
+describe("formatDuration", () => {
+    test("formats sub-hour durations as MM:SS", () => {
+        expect(formatDuration(0)).toBe("0:00");
+        expect(formatDuration(1_000)).toBe("0:01");
+        expect(formatDuration(7_000)).toBe("0:07");
+        expect(formatDuration(213_000)).toBe("3:33");
+        expect(formatDuration(2_405_000)).toBe("40:05");
+    });
+
+    test("formats hour+ durations as H:MM:SS", () => {
+        expect(formatDuration(3_600_000)).toBe("1:00:00");
+        expect(formatDuration(4_500_000)).toBe("1:15:00");
+        expect(formatDuration(3_723_000)).toBe("1:02:03");
+        expect(formatDuration(86_400_000)).toBe("24:00:00");
+    });
+
+    test("pads minutes and seconds to two digits", () => {
+        expect(formatDuration(60_000)).toBe("1:00");
+        expect(formatDuration(1_000)).toBe("0:01");
+        expect(formatDuration(3_660_000)).toBe("1:01:00");
+    });
+
+    test("handles negative input as zero", () => {
+        expect(formatDuration(-500)).toBe("0:00");
+    });
+});
 
 describe("iso8601DurationToMilliseconds", () => {
     test("converts hours, minutes and seconds", () => {

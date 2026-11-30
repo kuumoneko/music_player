@@ -1,7 +1,7 @@
 import { MusicSource, MusicType, HomeFeedSection, Track, Artist, Playlist } from "../../shared/types.ts";
 import Player from "../music/index.ts";
 import { parseBrowseResponse } from "../music/youtube/InnerTube/browse-parser";
-import { getLocalFileById, getPlaylist, getUserData, writeLogs, writeUserData } from "../db/index.ts";
+import { getLocalFileById, getPlaylist, getUserData, writeLogs, writeUserDatas } from "../db/index.ts";
 import { resolveId, trackToFront } from "../lib/hash.ts";
 import { isPinBroken } from "../music/youtube-data-api/index.ts";
 import { Resource } from "../cache/resource.ts";
@@ -32,6 +32,7 @@ const homeResources = new Map<string, Resource<HomeData>>();
 const HOME_FEED_TTL = 30 * 60_000;
 const HOME_FEED_RESOURCE_MAX = 5;
 const homeFeedResources = new Map<string, Resource<{ sections: HomeFeedSection[] }>>();
+const HOME_FEED_CACHE_VERSION = "2026-11-30";
 let emitDataChanged: ((key: string) => void) | null = null;
 
 export function setHomeEmitDataChanged(fn: (key: string) => void) {
@@ -217,12 +218,17 @@ function getHomeFeedResource(player: Player, pin: string[] | null): Resource<{ s
             loadPartial: () => loadHomeFeed(player, pin),
             loadFull: () => loadHomeFeed(player, pin),
             loadPersisted: () => {
+                const ver = getUserData("homeFeedSectionsVersion");
+                if (ver !== HOME_FEED_CACHE_VERSION) return null;
                 const data = getUserData("homeFeedSections");
                 if (!data || !Array.isArray(data.sections) || typeof data.at !== "number") return null;
                 return { data: { sections: data.sections }, at: data.at, complete: true };
             },
             persist: (state) => {
-                writeUserData("homeFeedSections", { sections: state.data.sections, at: state.at });
+                writeUserDatas({
+                    homeFeedSectionsVersion: HOME_FEED_CACHE_VERSION,
+                    homeFeedSections: { sections: state.data.sections, at: state.at },
+                });
             },
             emit: () => emitDataChanged?.("homeFeed"),
         });

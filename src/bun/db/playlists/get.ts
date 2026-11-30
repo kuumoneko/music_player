@@ -4,7 +4,7 @@ import getTracks from "../tracks/get.ts";
 
 const getPlaylistStmt = db.prepare(`
   SELECT 
-    p.id, p.name, p.source, p.thumbnail, p.duration, p.lastFetched, p.etag,
+    p.id, p.name, p.source, p.thumbnail, p.duration, p.lastFetched, p.etag, p.itemCount,
     -- Group all connected track IDs into a JSON array: '["id1", "id2"]'
     json_group_array(pt.track_id ORDER BY pt.position ASC, pt.addedAt ASC) as track_ids_json
   FROM playlists p
@@ -30,7 +30,7 @@ export function isPlaylistMissing(id: string, ttlMs: number): boolean {
 export default function getPlaylist(id: string, includeTracks: boolean = true): Playlist | null {
     interface PlaylistRow {
         id: string; name: string; source: MusicSource;
-        thumbnail: string; duration: number; lastFetched: number | null; etag: string | null; track_ids_json: string;
+        thumbnail: string; duration: number; lastFetched: number | null; etag: string | null; itemCount: number | null; track_ids_json: string;
     }
     const row = getPlaylistStmt.get({ $id: id }) as PlaylistRow;
     if (!row) return null;
@@ -50,6 +50,7 @@ export default function getPlaylist(id: string, includeTracks: boolean = true): 
         ids: trackIds,
         lastFetched: row.lastFetched ?? undefined,
         etag: row.etag ?? undefined,
+        itemCount: row.itemCount ?? undefined,
     };
 
     if (includeTracks && trackIds.length > 0) {
