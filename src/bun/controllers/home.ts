@@ -255,14 +255,15 @@ async function loadHomeFeed(player: Player, pin: string[] | null): Promise<{ dat
                         else playlists.push(parsed as Playlist);
                     }
                 }
-                if (tracks.length > 0) {
-                    sections.push({ title: section.title, type: "mixed", items: tracks, itemType: "track" });
-                }
-                if (playlists.length > 0) {
-                    sections.push({ title: section.title, type: "mixed", items: playlists, itemType: "playlist" });
-                }
-                if (artists.length > 0) {
-                    sections.push({ title: section.title, type: "mixed", items: artists, itemType: "artist" });
+                const hasContent = tracks.length || playlists.length || artists.length;
+                if (hasContent) {
+                    const dominantType = tracks.length > 0 ? "track" : playlists.length > 0 ? "playlist" : "artist";
+                    const existing = sections.find(s => s.title === section.title && s.itemType === dominantType);
+                    if (existing) {
+                        existing.items.push(...tracks, ...playlists, ...artists);
+                    } else {
+                        sections.push({ title: section.title, type: "mixed", items: [...tracks, ...playlists, ...artists], itemType: dominantType });
+                    }
                 }
             }
         }

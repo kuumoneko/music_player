@@ -133,7 +133,12 @@ public sealed partial class DetailPage : Page
                 HeaderKind.Text = "Playlist";
                 HeaderTitle.Text = playlist.Name;
                 ShellPage.SetTitle(playlist.Name);
-                HeaderSubtitle.Text = $"{playlist.Tracks?.Length ?? 0} tracks";
+                var count = playlist.ItemCount ?? playlist.Ids?.Length ?? playlist.Tracks?.Length ?? 0;
+                HeaderSubtitle.Text = count + " tracks";
+                if (playlist.Duration > 0)
+                {
+                    HeaderSubtitle.Text += " · " + TrackRow.FormatDuration(playlist.Duration);
+                }
                 await ImageAttach.LoadAsync(HeaderThumb, playlist.Thumbnail);
                 _entry = EntryFormat.Build(_nav.Source, MusicType.Playlist, playlist.Id);
                 var tracks = playlist.Tracks ?? [];

@@ -411,7 +411,7 @@ public sealed partial class SearchPage : Page
         switch (_selectedType)
         {
             case MusicType.Playlist:
-                rows = _result.Playlists.Select(p => (object)new MediaCard("playlist", p.Source, MusicType.Playlist, p.Id, p.Name, $"{p.Tracks?.Length ?? 0} tracks", p.Thumbnail)).ToArray();
+                rows = _result.Playlists.Select(p => (object)new MediaCard("playlist", p.Source, MusicType.Playlist, p.Id, p.Name, $"{(p.ItemCount ?? p.Ids?.Length ?? p.Tracks?.Length ?? 0)} tracks", p.Thumbnail)).ToArray();
                 ResultList.ItemTemplate = (DataTemplate)App.Current.Resources["CardTemplate"];
                 break;
             case MusicType.Artist:
@@ -471,7 +471,7 @@ public sealed partial class SearchPage : Page
     {
         object[] added = _selectedType switch
         {
-            MusicType.Playlist => more.Playlists.Select(p => (object)new MediaCard("playlist", p.Source, MusicType.Playlist, p.Id, p.Name, $"{p.Tracks?.Length ?? 0} tracks", p.Thumbnail)).ToArray(),
+            MusicType.Playlist => more.Playlists.Select(p => (object)new MediaCard("playlist", p.Source, MusicType.Playlist, p.Id, p.Name, $"{(p.ItemCount ?? p.Ids?.Length ?? p.Tracks?.Length ?? 0)} tracks", p.Thumbnail)).ToArray(),
             MusicType.Artist => more.Artists.Select(a => (object)new MediaCard("artist", a.Source, MusicType.Artist, a.Id, a.Name, "Artist", a.Thumbnail)).ToArray(),
             _ => more.Tracks.Select(TrackRow.FromTrack).Cast<object>().ToArray(),
         };

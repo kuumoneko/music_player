@@ -631,7 +631,10 @@ public sealed partial class PlayerBar : UserControl
     private static string FormatTime(int ms)
     {
         var total = Math.Max(0, ms / 1000);
-        return $"{total / 60}:{total % 60:00}";
+        var h = total / 3600;
+        var m = total % 3600 / 60;
+        var s = total % 60;
+        return h > 0 ? $"{h}:{m:00}:{s:00}" : $"{m}:{s:00}";
     }
 
     public void TogglePlayPause()

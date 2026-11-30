@@ -492,9 +492,10 @@ export class YoutubeDataAPI {
                     name: cached?.name ?? "",
                     id,
                     thumbnail: cached?.thumbnail ?? "",
-                    duration: 0,
-                    ids: [],
-                    tracks: [],
+                    duration: cached?.duration ?? 0,
+                    ids: cached?.ids ?? [],
+                    tracks: cached?.tracks ?? [],
+                    itemCount: cached?.itemCount,
                 } as Playlist;
             }
 
@@ -506,6 +507,8 @@ export class YoutubeDataAPI {
                     id: cached.id,
                     thumbnail: cached.thumbnail,
                     duration: tracks.reduce((sum, t) => sum + (t.duration ?? 0), 0),
+                    ids: cached.ids,
+                    itemCount: cached.itemCount,
                     tracks,
                 } as Playlist;
             }

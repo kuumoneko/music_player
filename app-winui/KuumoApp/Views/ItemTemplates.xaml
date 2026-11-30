@@ -92,7 +92,8 @@
                 Text="{Binding DurationText}"
                 FontSize="13"
                 Opacity="0.7"
-                VerticalAlignment="Center" />
+                VerticalAlignment="Center"
+                TextTrimming="CharacterEllipsis" />
             <Button
                 Grid.Column="3"
                 Tag="{Binding}"
