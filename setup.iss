@@ -2,7 +2,7 @@
 ; Staging payload expected at: build\package\
 
 #ifndef MyAppVersion
-  #define MyAppVersion "7.3.1"
+  #define MyAppVersion "7.4.0"
 #endif
 
 #ifndef MyAppBaseName
