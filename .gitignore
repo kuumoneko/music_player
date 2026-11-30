@@ -22,3 +22,4 @@ bun.lock\
 TODO.md
 sub_TODO.md
 /tests/manual
+.opencode/
