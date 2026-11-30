@@ -1,6 +1,6 @@
 ﻿{
     "name": "kuumoapp",
-    "version": "7.3.1",
+    "version": "7.4.0",
     "type": "module",
     "description": "KuumoApp music player (WinUI 3 + Bun backend)",
     "scripts": {
