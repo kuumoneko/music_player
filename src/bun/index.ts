@@ -82,12 +82,14 @@ try {
 	if (!isValidContextEntry(getUserData("nextfrom"))) {
 		const staleNextfrom = getUserData("nextfrom");
 		writeLogs([{ type: "info", message: `nextfrom is invalid, clearing: "${staleNextfrom}"` }]);
+		writeUserData("__stale_nextfrom_backup", staleNextfrom ?? undefined);
 		writeUserData("nextfrom", "");
 	}
 	const staleBatch = getUserData("batchQueue") ?? [];
 	const cleanBatch = staleBatch.filter(isValidContextEntry);
 	if (cleanBatch.length !== staleBatch.length) {
 		writeLogs([{ type: "info", message: `batchQueue had ${staleBatch.length - cleanBatch.length} invalid entries, cleared` }]);
+		writeUserData("__stale_batchQueue_backup", staleBatch);
 		writeUserData("batchQueue", cleanBatch);
 	}
 	purgeExpiredSearchCache();
