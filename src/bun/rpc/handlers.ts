@@ -3,10 +3,10 @@ import { stat } from "node:fs/promises";
 import type DiscordRPC from "../discord/index.ts";
 import type Player from "../music/index.ts";
 import DownloadController from "../controllers/download.ts";
-import HomeController, { HomeFeedController, clearHomeCaches, getHomeArtists, getHomePlaylists, getHomeTracks, getHomeNewTracks, notifyHomeChanged } from "../controllers/home.ts";
+import { getHomeFeed, getHomeFeedSnapshot, getHomeFeedSections, clearHomeCaches, getHomeArtists, getHomePlaylists, getHomeTracks, getHomeNewTracks, notifyHomeChanged, setHomeLoadVersion, getHomeData } from "../controllers/home.ts";
 import MusicController from "../controllers/music.ts";
 import formatArtists from "../../shared/utils/formatArtist.ts";
-import { SleepMode, Repeat, Track, Shuffle } from "../../shared/types.ts";
+import { SleepMode, Repeat, Track, Shuffle, HomeFeedSectionKey } from "../../shared/types.ts";
 import { MusicSource, MusicType, UserData } from "../../shared/types.ts";
 import { QueueManager } from "../queue/manager.ts";
 import {
@@ -39,6 +39,7 @@ import SearchController from "../controllers/search.ts";
 
 export interface RpcContext {
   player: Player;
+  queueManager?: QueueManager;
   current: {
     time: number;
     duration: number;
@@ -58,7 +59,6 @@ export interface RpcContext {
   setDiscordRPC: () => void;
 }
 
-const rateLimitMap = new Map<string, number>();
 const RATE_LIMIT_MS = 500;
 
 const imageCache = new Map<string, { data: string; at: number }>();
@@ -169,26 +169,23 @@ export function isUiVisible() { return uiVisible; }
 let downloadInFlight = false;
 
 function withRateLimit<T extends (...args: any[]) => any>(fn: T, name: string): T {
+  const results = new Map<string, { at: number; value: Promise<unknown> }>();
   return ((...args: any[]) => {
     const now = Date.now();
-    const last = rateLimitMap.get(name) ?? 0;
-    if (now - last < RATE_LIMIT_MS) {
-      throw new Error(`Rate limited: ${name}`);
+    const key = args.length === 0 ? name : `${name}:${JSON.stringify(args)}`;
+    const prev = results.get(key);
+    if (prev && now - prev.at < RATE_LIMIT_MS) {
+      return prev.value;
     }
-    rateLimitMap.set(name, now);
-    return fn(...args);
+    const value = Promise.resolve(fn(...args)).catch((e) => {
+      results.delete(key);
+      throw e;
+    });
+    results.set(key, { at: now, value });
+    return value;
   }) as T;
 }
 
-const inflightRequests = new Map<string, Promise<unknown>>();
-
-function withInFlight<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const existing = inflightRequests.get(key) as Promise<T> | undefined;
-  if (existing) return existing;
-  const run = fn().finally(() => inflightRequests.delete(key));
-  inflightRequests.set(key, run);
-  return run;
-}
 
 function withErrorLog<T, A extends unknown[]>(
   label: string,
@@ -208,11 +205,11 @@ function withErrorLog<T, A extends unknown[]>(
 }
 
 export function createRpcHandlers(ctx: RpcContext) {
-  const { player, current, isLocal, isDiscord, DiscordClientId, emitToFrontend, play, setDiscordRPC } = ctx;
+  const { player, queueManager: qm, current, isLocal, isDiscord, DiscordClientId, emitToFrontend, play, setDiscordRPC } = ctx;
   
   // Define missing functions that are referenced in the handler methods
   let playIntentSeq = 0;
-  const queueManager = new QueueManager(player);
+  const queueManager = qm ?? new QueueManager(player);
 
   /**
    * Play a track — used by the `play` RPC and (via `fromPrevious`) by `previous`.
@@ -415,14 +412,23 @@ export function createRpcHandlers(ctx: RpcContext) {
     getHomeData: withRateLimit(
       withErrorLogEmit("getHomeData", async () => {
         const pin = getUserData("pin");
-        return HomeController(player, pin);
+        if (!pin) return { artists: [], playlists: [], newTracks: [], tracks: [] };
+        return getHomeData(player, pin);
       }),
       "getHomeData",
     ),
 
     getHomeFeed: withErrorLogEmit("getHomeFeed", async () => {
       const pin = getUserData("pin");
-      return withInFlight(`homeFeed:${JSON.stringify(pin)}`, () => HomeFeedController(player, pin));
+      return getHomeFeed(player, pin);
+    }),
+
+    getHomeFeedSnapshot: withErrorLogEmit("getHomeFeedSnapshot", () => Promise.resolve(getHomeFeedSnapshot(getUserData("pin")))),
+
+    getHomeFeedSections: withErrorLogEmit("getHomeFeedSections", async ({ keys, loadVersion }: { keys?: HomeFeedSectionKey[], loadVersion?: number }) => {
+      const pin = getUserData("pin");
+      if (loadVersion != null) setHomeLoadVersion(loadVersion);
+      return getHomeFeedSections(keys ?? [], player, pin);
     }),
 
     getHomeArtists: withRateLimit(

@@ -1,10 +1,9 @@
-import { MusicSource, MusicType, HomeFeedSection, Track, Artist, Playlist } from "../../shared/types.ts";
+import { MusicSource, MusicType, HomeFeedSection, HomeFeedSectionKey, HomeFeedSectionStatus, HomeFeedSectionUpdate, HomeFeedSnapshot, Track, Artist, Playlist } from "../../shared/types.ts";
 import Player from "../music/index.ts";
 import { parseBrowseResponse } from "../music/youtube/InnerTube/browse-parser";
-import { getLocalFileById, getPlaylist, getUserData, writeLogs, writeUserDatas } from "../db/index.ts";
+import { getLocalFileById, getPlaylist, getUserData, writeUserDatas } from "../db/index.ts";
 import { resolveId, trackToFront } from "../lib/hash.ts";
 import { isPinBroken } from "../music/youtube-data-api/index.ts";
-import { Resource } from "../cache/resource.ts";
 
 interface Pin {
     source: MusicSource,
@@ -26,74 +25,115 @@ export interface HomeData {
     tracks: Track[],
 }
 
-const CACHE_TTL = 30_000;
-const HOME_RESOURCE_MAX = 5;
-const homeResources = new Map<string, Resource<HomeData>>();
-const HOME_FEED_TTL = 30 * 60_000;
-const HOME_FEED_RESOURCE_MAX = 5;
-const homeFeedResources = new Map<string, Resource<{ sections: HomeFeedSection[] }>>();
-const HOME_FEED_CACHE_VERSION = "2026-11-30";
+const HOME_FEED_PROGRESSIVE_VERSION = "2026-11-30";
+const HOME_FEED_SECTION_ORDER: HomeFeedSectionKey[] = [
+    "recently_played", "pinned_artists", "pinned_playlists",
+    "pinned_tracks", "browse", "pinned_new_tracks",
+];
+const ALL_PROGRESSIVE_KEYS = HOME_FEED_SECTION_ORDER.filter(k => k !== "recently_played");
+
+// 30s TTL cache for getHomeData (RESTORED — prevents duplicate YouTube API calls).
+let homeDataCache: HomeData | null = null;
+let homeDataCachePin: string | null = null;
+let homeDataCacheAt: number = 0;
+const HOME_DATA_CACHE_MS = 30_000;
+
+interface ProgressiveFeedState {
+    sections: Partial<Record<HomeFeedSectionKey, HomeFeedSection[]>>;
+    status: Partial<Record<HomeFeedSectionKey, HomeFeedSectionStatus>>;
+    errors: Partial<Record<HomeFeedSectionKey, string>>;
+    jobs: Partial<Record<HomeFeedSectionKey, Promise<void>>>;
+    sharedUpdates?: HomeFeedSectionUpdate[];
+    at: number;
+}
+const progressiveFeeds = new Map<string, ProgressiveFeedState>();
+let emitSectionUpdate: ((u: HomeFeedSectionUpdate) => void) | null = null;
+let _currentLoadVersion = 0;
+
+export function setHomeLoadVersion(v: number) {
+    _currentLoadVersion = v;
+}
+
+// Debounced persistence coalescing (Fix #1): batch concurrent finishers into one write.
+let _persistDebounceMs = 250;
+let _persistTimer: ReturnType<typeof setTimeout> | null = null;
+let _pendingPersist: { pin: string[] | null; state: ProgressiveFeedState } | null = null;
+let _persistInFlight = false;
+let _persistDirty = false;
+
+function schedulePersist(pin: string[] | null, state: ProgressiveFeedState) {
+    _pendingPersist = { pin, state };
+    if (_persistInFlight || _persistTimer) return;
+    // Start immediate write with a short debounce to coalesce concurrent finishers.
+    _persistInFlight = true;
+    _persistTimer = setTimeout(() => {
+        _persistTimer = null;
+        if (_pendingPersist) {
+            persistProgressive(_pendingPersist.pin, _pendingPersist.state);
+            _pendingPersist = null;
+            _persistInFlight = false;
+            // If another section finished while we were writing, re-queue immediately.
+            if (_persistDirty) {
+                _persistDirty = false;
+                const next: { pin: string[] | null; state: ProgressiveFeedState } | undefined = (_pendingPersist as { pin: string[] | null; state: ProgressiveFeedState } | null) || undefined;
+                if (next) schedulePersist(next.pin, next.state);
+            }
+        }
+    }, _persistDebounceMs);
+}
+
 let emitDataChanged: ((key: string) => void) | null = null;
 
 export function setHomeEmitDataChanged(fn: (key: string) => void) {
     emitDataChanged = fn;
 }
 
+export function setHomeEmitSectionUpdate(fn: (u: HomeFeedSectionUpdate) => void) {
+    emitSectionUpdate = fn;
+}
+
 export function notifyHomeChanged() {
+    progressiveFeeds.clear();
+    homeDataCache = null;
+    homeDataCachePin = null;
+    homeDataCacheAt = 0;
+    writeUserDatas({ homeFeedProgressive: undefined });
     emitDataChanged?.("homeFeed");
 }
 
 export function clearHomeCaches() {
-    homeResources.clear();
-    homeFeedResources.clear();
+    progressiveFeeds.clear();
+    homeDataCache = null;
+    homeDataCachePin = null;
+    homeDataCacheAt = 0;
     recentCache = null;
+    writeUserDatas({ homeFeedProgressive: undefined });
 }
 
-async function loadHomeData(player: Player, pin: string[]): Promise<{ data: HomeData; complete?: boolean } | null> {
-    const newPins = parsePins(pin);
-    const artistPins = newPins.filter((item: Pin) => item.type === MusicType.Artist && !isPinBroken(`${item.source}:${item.type}:${item.id}`));
-    const playlistPins = newPins.filter((item: Pin) => item.type === MusicType.Playlist);
-    const trackPins = newPins.filter((item: Pin) => item.type === MusicType.Track);
+function pinKey(pin: string[] | null) { return JSON.stringify(pin); }
 
-    const [pinArtists, pinPlaylists, pinTracks, ytbNewTracks] = await Promise.all([
-        Promise.all(artistPins.map((item: Pin) => player.youtubeDataAPI.fetchArtist(item.id, true).catch(() => null))),
-        Promise.all(playlistPins.map((item: Pin) => {
-            if (item.source === MusicSource.Local) return getPlaylist(item.id, true);
-            return player.youtubeDataAPI.fetchPlaylist(item.id, true).catch(() => null);
-        })),
-        player.youtubeDataAPI.fetchTrack(trackPins.map(item => item.id)).catch(() => []),
-        player.youtubeDataAPI.getNewTracks(artistPins.map((item: Pin) => item.id).filter(item => item !== undefined)).catch(() => []),
-    ]);
-
-    return { data: { artists: pinArtists, playlists: pinPlaylists, newTracks: ytbNewTracks, tracks: pinTracks }, complete: true };
+function readPersistedProgressive(pin: string[] | null): ProgressiveFeedState | null {
+    const saved = getUserData("homeFeedProgressive");
+    if (!saved || saved.version !== HOME_FEED_PROGRESSIVE_VERSION) return null;
+    if (saved.pinKey !== pinKey(pin)) return null;
+    const status: Partial<Record<HomeFeedSectionKey, HomeFeedSectionStatus>> = {};
+    for (const key of ALL_PROGRESSIVE_KEYS) status[key] = key in saved.sections ? "ready" : "pending";
+    for (const key of saved.failed) status[key] = "error";
+    return { sections: saved.sections, status, errors: {}, jobs: {}, at: saved.at };
 }
 
-function getHomeResource(player: Player, pin: string[]): Resource<HomeData> {
-    const key = `homeFeed:${JSON.stringify(pin)}`;
-    let resource = homeResources.get(key);
-    if (!resource) {
-        resource = new Resource<HomeData>({
-            key,
-            ttl: CACHE_TTL,
-            loadPartial: () => loadHomeData(player, pin),
-            loadFull: () => loadHomeData(player, pin),
-            emit: () => emitDataChanged?.("homeFeed"),
-        });
-        homeResources.set(key, resource);
-        if (homeResources.size > HOME_RESOURCE_MAX) {
-            const oldest = homeResources.keys().next().value as string;
-            homeResources.delete(oldest);
-            writeLogs([{ type: "info", message: `Home resource evicted: ${oldest}` }]);
-        }
-    }
-    return resource;
-}
-
-export default async function HomeController(player: Player, pin: string[] | null): Promise<HomeData> {
-    if (pin === null) {
-        return { artists: [], playlists: [], newTracks: [], tracks: [] }
-    }
-    return await getHomeResource(player, pin).get();
+function persistProgressive(pin: string[] | null, state: ProgressiveFeedState) {
+    const failed = (Object.keys(state.status) as HomeFeedSectionKey[])
+        .filter(k => state.status[k] === "error");
+    writeUserDatas({
+        homeFeedProgressive: {
+            version: HOME_FEED_PROGRESSIVE_VERSION,
+            pinKey: pinKey(pin),
+            at: state.at,
+            sections: state.sections,
+            failed,
+        },
+    });
 }
 
 export async function getHomeArtists(player: Player, pin: string[]): Promise<Artist[]> {
@@ -126,6 +166,200 @@ export async function getHomeNewTracks(player: Player, pin: string[]): Promise<T
     const results = await player.youtubeDataAPI.getNewTracks(artistPins.map((item: Pin) => item.id).filter(Boolean)).catch(() => []);
     results.sort((a, b) => new Date(b.releasedDate).getTime() - new Date(a.releasedDate).getTime());
     return results;
+}
+
+type PinnedSections = Partial<Record<HomeFeedSectionKey, HomeFeedSection[]>>;
+
+async function loadPinnedSections(player: Player, pin: string[] | null): Promise<PinnedSections> {
+    if (pin === null) return {};
+    const out: PinnedSections = {};
+    const [artists, playlists, tracks, newTracks] = await Promise.all([
+        getHomeArtists(player, pin).catch(() => [] as Artist[]),
+        getHomePlaylists(player, pin).catch(() => [] as Playlist[]),
+        getHomeTracks(player, pin).catch(() => [] as Track[]),
+        getHomeNewTracks(player, pin).catch(() => [] as Track[]),
+    ]);
+    if (artists.length) out.pinned_artists = [{ title: "Your Artists", type: "pinned_artists", items: artists, itemType: "artist" }];
+    if (playlists.length) out.pinned_playlists = [{ title: "Your Playlists", type: "pinned_playlists", items: playlists, itemType: "playlist" }];
+    if (tracks.length) out.pinned_tracks = [{ title: "Your Tracks", type: "pinned_tracks", items: tracks, itemType: "track" }];
+    if (newTracks.length) out.pinned_new_tracks = [{ title: "New From Your Artists", type: "pinned_new_tracks", items: newTracks, itemType: "track" }];
+    return out;
+}
+
+export async function getHomeData(player: Player, pin: string[]): Promise<HomeData> {
+    const cacheKey = JSON.stringify(pin);
+    const now = Date.now();
+    if (homeDataCachePin === cacheKey && now - homeDataCacheAt < HOME_DATA_CACHE_MS) {
+        return homeDataCache!;
+    }
+    const [artists, playlists, tracks, newTracks] = await Promise.all([
+        getHomeArtists(player, pin).catch(() => [] as Artist[]),
+        getHomePlaylists(player, pin).catch(() => [] as Playlist[]),
+        getHomeTracks(player, pin).catch(() => [] as Track[]),
+        getHomeNewTracks(player, pin).catch(() => [] as Track[]),
+    ]);
+    const result: HomeData = { artists, playlists, tracks, newTracks };
+    homeDataCache = result;
+    homeDataCachePin = cacheKey;
+    homeDataCacheAt = now;
+    return result;
+}
+
+export async function getHomeFeed(player: Player, pin: string[] | null): Promise<{ sections: HomeFeedSection[] }> {
+    if (pin === null) return { sections: [] };
+    const [pinned, browse] = await Promise.all([
+        loadPinnedSections(player, pin),
+        loadBrowseSections(player),
+    ]);
+    const ordered: HomeFeedSection[] = [];
+    for (const k of HOME_FEED_SECTION_ORDER) {
+        if (k === "recently_played") continue;
+        const secs = k === "browse" ? browse : pinned[k];
+        if (secs && secs.length) ordered.push(...secs);
+    }
+    const recent = await getRecentlyPlayedSection(player);
+    if (recent) ordered.unshift(recent);
+    return { sections: ordered };
+}
+
+export function getHomeFeedSnapshot(pin: string[] | null): HomeFeedSnapshot {
+    const key = pinKey(pin);
+    const state = progressiveFeeds.get(key);
+    if (!state) {
+        // Return cached persisted data or empty snapshot.
+        const saved = getUserData("homeFeedProgressive");
+        if (saved && saved.version === HOME_FEED_PROGRESSIVE_VERSION && saved.pinKey === key) {
+            return {
+                version: HOME_FEED_PROGRESSIVE_VERSION,
+                sections: saved.sections,
+                pending: ALL_PROGRESSIVE_KEYS.filter(k => !(k in saved.sections) || !saved.sections[k]?.length),
+                failed: saved.failed ?? [],
+            };
+        }
+        return { version: HOME_FEED_PROGRESSIVE_VERSION, sections: {}, pending: [...ALL_PROGRESSIVE_KEYS], failed: [] };
+    }
+    const sections: Partial<Record<HomeFeedSectionKey, HomeFeedSection[]>> = {};
+    for (const k of ALL_PROGRESSIVE_KEYS) {
+        if (state.sections[k]?.length) sections[k] = state.sections[k];
+    }
+    const pending: HomeFeedSectionKey[] = [];
+    const failed: HomeFeedSectionKey[] = [];
+    for (const k of ALL_PROGRESSIVE_KEYS) {
+        if (state.status[k] === "error") failed.push(k);
+        else if (state.status[k] === "pending") pending.push(k);
+    }
+    return { version: HOME_FEED_PROGRESSIVE_VERSION, sections, pending, failed };
+}
+
+export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Player, pin: string[] | null): Promise<{ updates: HomeFeedSectionUpdate[] }> {
+    const key = pinKey(pin);
+    let state = progressiveFeeds.get(key);
+    if (!state) {
+        const persisted = readPersistedProgressive(pin);
+        state = persisted ?? { sections: {}, status: {}, errors: {}, jobs: {}, at: Date.now() };
+        for (const k of ALL_PROGRESSIVE_KEYS) {
+            if (!(k in state.status)) state.status[k] = "pending";
+        }
+        progressiveFeeds.set(key, state);
+    }
+
+    const updates: HomeFeedSectionUpdate[] = [];
+    const loadJobs: Partial<Record<HomeFeedSectionKey, Promise<void>>> = {};
+
+    for (const k of keys) {
+        if (k === "recently_played") {
+            // recently_played is not progressive; load directly.
+            loadJobs[k] = (async () => {
+                try {
+                    const section = await getRecentlyPlayedSection(player);
+                    const secs = section ? [section] : [];
+                    const upd: HomeFeedSectionUpdate = { key: k, status: "ready", sections: secs, at: Date.now(), loadVersion: _currentLoadVersion };
+                    updates.push(upd);
+                    emitSectionUpdate?.(upd);
+                } catch (err) {
+                    const upd: HomeFeedSectionUpdate = { key: k, status: "error", sections: [], error: err instanceof Error ? err.message : String(err), at: Date.now(), loadVersion: _currentLoadVersion };
+                    updates.push(upd);
+                    emitSectionUpdate?.(upd);
+                }
+            })();
+            state.jobs[k] = loadJobs[k];
+            continue;
+        }
+        if (state.jobs[k]) {
+            // Already in-flight; share our updates array so the job pushes here.
+            const existingUpdates = state.sharedUpdates;
+            if (existingUpdates) {
+                loadJobs[k] = state.jobs[k];
+            } else {
+                state.sharedUpdates = updates;
+                loadJobs[k] = (async () => {
+                    try {
+                        let secs: HomeFeedSection[] = [];
+                        if (k === "browse") {
+                            secs = await loadBrowseSections(player);
+                        } else if (k === "pinned_artists" || k === "pinned_playlists" || k === "pinned_tracks" || k === "pinned_new_tracks") {
+                            const pinned = await loadPinnedSections(player, pin);
+                            secs = pinned[k] ?? [];
+                        }
+                        state.sections[k] = secs;
+                        state.status[k] = "ready";
+                        delete state.errors[k];
+                        state.at = Date.now();
+                        if (_persistInFlight) { _pendingPersist = { pin, state }; _persistDirty = true; } else schedulePersist(pin, state);
+                        const upd: HomeFeedSectionUpdate = { key: k, status: "ready", sections: secs, at: state.at, loadVersion: _currentLoadVersion };
+                        updates.push(upd);
+                        emitSectionUpdate?.(upd);
+                    } catch (err) {
+                        state.status[k] = "error";
+                        state.errors[k] = err instanceof Error ? err.message : String(err);
+                        state.at = Date.now();
+                        if (_persistInFlight) { _pendingPersist = { pin, state }; _persistDirty = true; } else schedulePersist(pin, state);
+                        const upd: HomeFeedSectionUpdate = { key: k, status: "error", sections: [], error: state.errors[k], at: state.at, loadVersion: _currentLoadVersion };
+                        updates.push(upd);
+                        emitSectionUpdate?.(upd);
+                    } finally {
+                        delete state.jobs[k];
+                        delete state.sharedUpdates;
+                    }
+                })();
+                state.jobs[k] = loadJobs[k];
+            }
+        } else {
+            loadJobs[k] = (async () => {
+                try {
+                    let sections: HomeFeedSection[] = [];
+                    if (k === "browse") {
+                        sections = await loadBrowseSections(player);
+                    } else if (k === "pinned_artists" || k === "pinned_playlists" || k === "pinned_tracks" || k === "pinned_new_tracks") {
+                        const pinned = await loadPinnedSections(player, pin);
+                        sections = pinned[k] ?? [];
+                    }
+                    state.sections[k] = sections;
+                    state.status[k] = "ready";
+                    delete state.errors[k];
+                    state.at = Date.now();
+                    if (_persistInFlight) { _pendingPersist = { pin, state }; _persistDirty = true; } else schedulePersist(pin, state);
+                    const upd: HomeFeedSectionUpdate = { key: k, status: "ready", sections, at: state.at, loadVersion: _currentLoadVersion };
+                    updates.push(upd);
+                    emitSectionUpdate?.(upd);
+                } catch (err) {
+                    state.status[k] = "error";
+                    state.errors[k] = err instanceof Error ? err.message : String(err);
+                    state.at = Date.now();
+                    if (_persistInFlight) { _pendingPersist = { pin, state }; _persistDirty = true; } else schedulePersist(pin, state);
+                    const upd: HomeFeedSectionUpdate = { key: k, status: "error", sections: [], error: state.errors[k], at: state.at, loadVersion: _currentLoadVersion };
+                    updates.push(upd);
+                    emitSectionUpdate?.(upd);
+                } finally {
+                    delete state.jobs[k];
+                }
+            })();
+            state.jobs[k] = loadJobs[k];
+        }
+    }
+
+    await Promise.allSettled(Object.values(loadJobs));
+    return { updates };
 }
 
 function parseBrowseItem(item: { id: string; title: string; type: "video" | "playlist" | "channel"; artist?: string; channelId?: string; duration?: number; thumbnail: string }): Track | Artist | Playlist | null {
@@ -162,21 +396,37 @@ function parseBrowseItem(item: { id: string; title: string; type: "video" | "pla
     return null;
 }
 
-export async function HomeFeedController(player: Player, pin: string[] | null): Promise<{ sections: HomeFeedSection[] }> {
-    const base = await getHomeFeedResource(player, pin).get();
-    const recent = await getRecentlyPlayedSection(player);
-    const sections = recent
-        ? [recent, ...base.sections.filter((s) => s.type !== "recently_played")]
-        : base.sections;
-    return { sections };
+async function loadBrowseSections(player: Player): Promise<HomeFeedSection[]> {
+    const sections: HomeFeedSection[] = [];
+    const browseData = await player.youtube?.browse("FEwhat_to_watch");
+    if (!browseData) return sections;
+    const parsed = parseBrowseResponse(browseData);
+    for (const section of parsed) {
+        const tracks: Track[] = [];
+        const playlists: Playlist[] = [];
+        const artists: Artist[] = [];
+        for (const item of section.items) {
+            const item2 = parseBrowseItem(item);
+            if (!item2) continue;
+            if ("artist" in item2) tracks.push(item2 as Track);
+            else if ("playlistId" in item2) artists.push(item2 as Artist);
+            else playlists.push(item2 as Playlist);
+        }
+        if (!(tracks.length || playlists.length || artists.length)) continue;
+        const dominantType = tracks.length > 0 ? "track" : playlists.length > 0 ? "playlist" : "artist";
+        const existing = sections.find(s => s.title === section.title && s.itemType === dominantType);
+        if (existing) existing.items.push(...tracks, ...playlists, ...artists);
+        else sections.push({ title: section.title, type: "mixed", items: [...tracks, ...playlists, ...artists], itemType: dominantType });
+    }
+    return sections;
 }
 
 const RECENT_LIMIT = 24;
 const RECENT_TTL = 60_000;
 const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;
-let recentCache: { key: string; at: number; section: HomeFeedSection | null } | null = null;
+export let recentCache: { key: string; at: number; section: HomeFeedSection | null } | null = null;
 
-async function getRecentlyPlayedSection(player: Player): Promise<HomeFeedSection | null> {
+export async function getRecentlyPlayedSection(player: Player): Promise<HomeFeedSection | null> {
     const ids: string[] = (getUserData("playedTrack") ?? []) as string[];
     // History is stored most recent last.
     const latestFirst = [...ids].reverse().slice(0, RECENT_LIMIT);
@@ -206,109 +456,4 @@ async function getRecentlyPlayedSection(player: Player): Promise<HomeFeedSection
 
     recentCache = { key, at: Date.now(), section };
     return section;
-}
-
-function getHomeFeedResource(player: Player, pin: string[] | null): Resource<{ sections: HomeFeedSection[] }> {
-    const key = `homeFeedSections:${pin === null ? "none" : JSON.stringify(pin)}`;
-    let resource = homeFeedResources.get(key);
-    if (!resource) {
-        resource = new Resource<{ sections: HomeFeedSection[] }>({
-            key,
-            ttl: HOME_FEED_TTL,
-            loadPartial: () => loadHomeFeed(player, pin),
-            loadFull: () => loadHomeFeed(player, pin),
-            loadPersisted: () => {
-                const ver = getUserData("homeFeedSectionsVersion");
-                if (ver !== HOME_FEED_CACHE_VERSION) return null;
-                const data = getUserData("homeFeedSections");
-                if (!data || !Array.isArray(data.sections) || typeof data.at !== "number") return null;
-                return { data: { sections: data.sections }, at: data.at, complete: true };
-            },
-            persist: (state) => {
-                writeUserDatas({
-                    homeFeedSectionsVersion: HOME_FEED_CACHE_VERSION,
-                    homeFeedSections: { sections: state.data.sections, at: state.at },
-                });
-            },
-            emit: () => emitDataChanged?.("homeFeed"),
-        });
-        homeFeedResources.set(key, resource);
-        if (homeFeedResources.size > HOME_FEED_RESOURCE_MAX) {
-            const oldest = homeFeedResources.keys().next().value as string;
-            homeFeedResources.delete(oldest);
-            writeLogs([{ type: "info", message: `Home feed resource evicted: ${oldest}` }]);
-        }
-    }
-    return resource;
-}
-
-async function loadHomeFeed(player: Player, pin: string[] | null): Promise<{ data: { sections: HomeFeedSection[] }; complete: boolean }> {
-    const sections: HomeFeedSection[] = [];
-
-    try {
-        const browseData = await player.youtube?.browse("FEwhat_to_watch");
-        if (browseData) {
-            const parsed = parseBrowseResponse(browseData);
-            for (const section of parsed) {
-                const tracks: Track[] = [];
-                const playlists: Playlist[] = [];
-                const artists: Artist[] = [];
-                for (const item of section.items) {
-                    const parsed = parseBrowseItem(item);
-                    if (parsed) {
-                        if ("artist" in parsed) tracks.push(parsed as Track);
-                        else if ("playlistId" in parsed) artists.push(parsed as Artist);
-                        else playlists.push(parsed as Playlist);
-                    }
-                }
-                const hasContent = tracks.length || playlists.length || artists.length;
-                if (hasContent) {
-                    const dominantType = tracks.length > 0 ? "track" : playlists.length > 0 ? "playlist" : "artist";
-                    const existing = sections.find(s => s.title === section.title && s.itemType === dominantType);
-                    if (existing) {
-                        existing.items.push(...tracks, ...playlists, ...artists);
-                    } else {
-                        sections.push({ title: section.title, type: "mixed", items: [...tracks, ...playlists, ...artists], itemType: dominantType });
-                    }
-                }
-            }
-        }
-    } catch {}
-
-    if (pin !== null) {
-        const newPins = parsePins(pin);
-        const artistPins = newPins.filter((item: Pin) => item.type === MusicType.Artist && !isPinBroken(`${item.source}:${item.type}:${item.id}`));
-        const playlistPins = newPins.filter((item: Pin) => item.type === MusicType.Playlist);
-        const trackPins = newPins.filter((item: Pin) => item.type === MusicType.Track);
-
-        const [pinArtists, pinPlaylists, pinTracks, ytbNewTracks] = await Promise.all([
-            Promise.all(artistPins.map(item => player.youtubeDataAPI.fetchArtist(item.id, true).catch(() => null))),
-            Promise.all(playlistPins.map(item => {
-                if (item.source === MusicSource.Local) return getPlaylist(item.id, true);
-                return player.youtubeDataAPI.fetchPlaylist(item.id, true).catch(() => null);
-            })),
-            player.youtubeDataAPI.fetchTrack(trackPins.map(item => item.id)).catch(() => []),
-            player.youtubeDataAPI.getNewTracks(artistPins.map(item => item.id).filter(Boolean)).catch(() => []),
-        ]);
-
-        const validArtists = pinArtists.filter((a): a is Artist => a !== null);
-        const validPlaylists = pinPlaylists.filter((p): p is Playlist => p !== null);
-        const validTracks = pinTracks.filter((t): t is Track => t !== null);
-
-        if (validArtists.length > 0) {
-            sections.push({ title: "Your Artists", type: "pinned_artists", items: validArtists, itemType: "artist" });
-        }
-        if (validPlaylists.length > 0) {
-            sections.push({ title: "Your Playlists", type: "pinned_playlists", items: validPlaylists, itemType: "playlist" });
-        }
-        if (validTracks.length > 0) {
-            sections.push({ title: "Your Tracks", type: "pinned_tracks", items: validTracks, itemType: "track" });
-        }
-        if (ytbNewTracks.length > 0) {
-            ytbNewTracks.sort((a, b) => new Date(b.releasedDate).getTime() - new Date(a.releasedDate).getTime());
-            sections.push({ title: "New From Your Artists", type: "pinned_new_tracks", items: ytbNewTracks, itemType: "track" });
-        }
-    }
-
-    return { data: { sections }, complete: true };
 }

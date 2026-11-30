@@ -29,6 +29,14 @@
                     sections: HomeFeedSection[],
                 }
             },
+            getHomeFeedSnapshot: {
+                params: {},
+                response: HomeFeedSnapshot
+            },
+            getHomeFeedSections: {
+                params: { keys: HomeFeedSectionKey[] },
+                response: { updates: HomeFeedSectionUpdate[] }
+            },
             getIsLocal: {
                 params: null,
                 response: boolean
@@ -334,6 +342,34 @@ export interface HomeFeedSection {
     itemType: "track" | "artist" | "playlist";
 }
 
+export type HomeFeedSectionKey =
+    | "recently_played"
+    | "pinned_artists"
+    | "pinned_playlists"
+    | "pinned_tracks"
+    | "browse"
+    | "pinned_new_tracks";
+
+export type HomeFeedSectionStatus = "pending" | "ready" | "error";
+
+// Full replacement for one key. `browse` may yield several HomeFeedSection rows,
+// so an update always carries the whole array for its key and merges by key only.
+export interface HomeFeedSectionUpdate {
+    key: HomeFeedSectionKey;
+    status: HomeFeedSectionStatus;
+    sections: HomeFeedSection[];
+    error?: string;
+    at: number;
+    loadVersion: number;
+}
+
+export interface HomeFeedSnapshot {
+    version: string;
+    sections: Partial<Record<HomeFeedSectionKey, HomeFeedSection[]>>;
+    pending: HomeFeedSectionKey[];
+    failed: HomeFeedSectionKey[];
+}
+
 export enum Status {
     idle = "idle",
     downloading = "downloading",
@@ -397,6 +433,13 @@ export interface UserData {
     brokenPins?: Record<string, { at: number, name: string }>,
     homeFeedSectionsVersion?: string,
     homeFeedSections?: { sections: HomeFeedSection[], at: number },
+    homeFeedProgressive?: {
+        version: string,
+        pinKey: string,
+        at: number,
+        sections: Partial<Record<HomeFeedSectionKey, HomeFeedSection[]>>,
+        failed: HomeFeedSectionKey[]
+    },
     themeMode?: "system" | "light" | "dark",
     dynamicAccent?: boolean,
     recentSearches?: string[],

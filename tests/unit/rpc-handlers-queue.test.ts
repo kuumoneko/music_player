@@ -134,14 +134,13 @@ describe("enqueuePlayerCommand serialization (1.4)", () => {
     expect(h.calls).toContain("play");
   });
 
-  test("a rate-limited command rejects without stalling the queue", async () => {
+  test("a rate-limited command coalesces without stalling the queue", async () => {
     const h = makeHarness({ delayMs: 5 });
     const track = { id: "vid3", name: "Third", source: MusicSource.Youtube };
 
-    await h.handlers.playNext({ track });
-    expect(() =>
-      h.handlers.playNext({ track: { id: "vid4", name: "Fourth", source: MusicSource.Youtube } }),
-    ).toThrow(/Rate limited/);
+    const p1 = h.handlers.playNext({ track });
+    const p2 = h.handlers.playNext({ track });
+    expect(p2).toBe(p1);
 
     await h.handlers.next();
     expect(h.calls).toContain("start:next");

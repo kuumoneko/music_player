@@ -66,28 +66,44 @@ function makeHandlers() {
 const track = (id: string) => ({ id, name: `song-${id}`, source: MusicSource.Youtube });
 
 describe("withRateLimit", () => {
-  test("rejects the second call to the same handler inside the window", async () => {
+  test("does not coalesce different args", async () => {
     const { handlers } = makeHandlers();
 
-    await handlers.playNext({ track: track("vid1") });
+    const p1 = handlers.playNext({ track: track("vid1") });
+    const p2 = handlers.playNext({ track: track("vid2") });
+    await p1;
+    await p2;
+    expect(p2).not.toBe(p1);
+  });
 
-    expect(() => handlers.playNext({ track: track("vid2") })).toThrow(/Rate limited: playNext/);
+  test("coalesces identical args inside the window", async () => {
+    const { handlers } = makeHandlers();
+
+    const p1 = handlers.playNext({ track: track("vid1") });
+    const p2 = handlers.playNext({ track: track("vid1") });
+    await p1;
+    await p2;
+    expect(p2).toBe(p1);
   });
 
   test("allows the same handler again once the window has passed", async () => {
     const { handlers } = makeHandlers();
 
-    await handlers.playNext({ track: track("vid1") });
+    const p1 = handlers.playNext({ track: track("vid1") });
     clock += RATE_LIMIT_MS;
 
-    await handlers.playNext({ track: track("vid2") });
+    const p2 = handlers.playNext({ track: track("vid2") });
+    expect(p2).not.toBe(p1);
+    await p1;
+    await p2;
   });
 
-  test("does not block other handlers while one is throttled", async () => {
+  test("coalesced call does not block other handlers", async () => {
     const { handlers, calls } = makeHandlers();
 
-    await handlers.playNext({ track: track("vid1") });
-    expect(() => handlers.playNext({ track: track("vid2") })).toThrow(/Rate limited/);
+    const p1 = handlers.playNext({ track: track("vid1") });
+    const p2 = handlers.playNext({ track: track("vid1") });
+    expect(p2).toBe(p1);
 
     await handlers.next();
 

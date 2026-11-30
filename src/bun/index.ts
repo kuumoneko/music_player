@@ -28,7 +28,7 @@ import { getHash, getPath } from "./lib/hash.ts";
 import { recordPlayed } from "./lib/history.ts";
 import { isValidContextEntry } from "./lib/nextfrom.ts";
 import { isPermanentUnavailable } from "./lib/unavailable.ts";
-import { notifyHomeChanged, setHomeEmitDataChanged } from "./controllers/home.ts";
+import { notifyHomeChanged, setHomeEmitDataChanged, setHomeEmitSectionUpdate } from "./controllers/home.ts";
 // --- Config ---
 const APP_ROOT = resolve("./");
 const appArgs = parseAppArgs(process.argv);
@@ -204,6 +204,7 @@ const emitError = (error: unknown) => {
 
 player.youtubeDataAPI.emitDataChanged = (key) => emitToFrontend("dataChanged", { key });
 setHomeEmitDataChanged((key) => emitToFrontend("dataChanged", { key }));
+setHomeEmitSectionUpdate((update) => emitToFrontend("homeFeedSection", update));
 
 const discordRPC = { instance: null as DiscordRPC | null };
 
@@ -530,6 +531,7 @@ let handlers: any;
 try {
 	handlers = createRpcHandlers({
 		player,
+		queueManager,
 		current,
 		isLocal: isLocal ?? false,
 		isDiscord: isDiscord ?? false,
