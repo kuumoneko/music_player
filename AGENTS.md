@@ -29,4 +29,5 @@ Windows-only music player (YouTube + local). **Stack**: Bun/TS backend (`src/bun
 
 ## Skills & General Rules
 - **Load skills before editing:** Use `winui3-csharp` for `app-winui/**` (`.cs`/`.xaml`/`.csproj`), `bun-ts-rpc` for `src/**` & `tests/**`, and `kuumo-package-release` for `scripts/package.ts` or `setup.iss`.
+- Keep `TODO.md` strictly as an atomic checklist (`- [ ] <id> <file:line> <action>`); never paste raw logs into `TODO.md`. After finishing a task, tick `[x]` in `TODO.md`, output `Done <id>.`, and stop immediately.
 - Keep `package.json` `"bun": "^1.4.0"` placeholder; never commit `apikeys/*.json`, `.env`, or `data/system.json`; check `git status` before assuming clean worktree; update Directory Map when files move/delete.

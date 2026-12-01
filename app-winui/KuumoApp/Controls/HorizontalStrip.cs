@@ -33,6 +33,16 @@ public sealed class HorizontalStrip : Grid
 
     public bool IsDragging => _dragging;
 
+    /// <summary>
+    /// The horizontal panel that holds the cards.
+    /// </summary>
+    public StackPanel CardPanel => _panel;
+
+    /// <summary>
+    /// Number of cards currently in the panel.
+    /// </summary>
+    public int CardCount => _panel.Children.Count;
+
     public HorizontalStrip()
     {
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -46,6 +56,7 @@ public sealed class HorizontalStrip : Grid
         Grid.SetRow(_bar, 1);
         Children.Add(panelArea);
         Children.Add(_bar);
+        _bar.Visibility = Visibility.Collapsed;
 
         SizeChanged += (_, _) =>
         {
@@ -89,6 +100,8 @@ public sealed class HorizontalStrip : Grid
     {
         _maxOffset = max;
         _bar.Maximum = max;
+        // Hide scrollbar when content fits exactly (no overflow).
+        _bar.Visibility = max > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (_offset > max)
         {
             SetOffset(max);

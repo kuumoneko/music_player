@@ -1,4 +1,5 @@
 ﻿using System.Text.Json;
+using KuumoApp.Controls;
 using KuumoApp.Models;
 using KuumoApp.Services;
 using Microsoft.UI.Dispatching;
@@ -10,13 +11,13 @@ namespace KuumoApp.Views;
 
 public sealed partial class HomePage : Page
 {
-    private const int MaxRowItems = 10;
     private int _loadVersion;
     private readonly Dictionary<string, long> _sectionAt = new();
     private readonly DispatcherQueueTimer _dataChangeTimer;
     private bool _windowVisible = true;
     private bool _loading;
     private bool _reloadPending;
+    private int _lastVisibleCount;
 
     private static readonly string[] FeedOrder =
     {
@@ -39,7 +40,7 @@ public sealed partial class HomePage : Page
             App.Services.Window.WindowHidden += () => _windowVisible = false;
             App.Services.Window.WindowShown += () => _windowVisible = true;
         }
-    }
+    }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
@@ -61,8 +62,6 @@ public sealed partial class HomePage : Page
         App.Services.Events.RefetchRequested -= OnRefetch;
         App.Services.Events.DataChanged -= OnDataChanged;
         App.Services.Events.HomeFeedSectionUpdated -= OnHomeFeedSection;
-        // Clear dictionaries to avoid stale references if user navigates away
-        // before LoadCoreAsync runs and clears them.
         _sectionHosts.Clear();
         _sectionBodies.Clear();
         _sectionWidgets.Clear();
@@ -160,7 +159,6 @@ public sealed partial class HomePage : Page
                 RenderSectionInto(kvp.Key, kvp.Value);
             }
         }
-        // Fix #3: track latest 'at' timestamps from snapshot for stale-event guard.
         foreach (var key in snapshot.Pending)
         {
             SetSectionPending(key, true);
@@ -169,7 +167,6 @@ public sealed partial class HomePage : Page
         {
             ShowSectionRetry(key, "Cached data unavailable");
         }
-        // Fix #6: ensure pending/failed keys take visual precedence over Sections entries.
         foreach (var key in snapshot.Pending)
         {
             if (_sectionWidgets.TryGetValue(key, out var widgets))
@@ -198,6 +195,66 @@ public sealed partial class HomePage : Page
     private void OnHomeFeedSection(HomeFeedSectionUpdateDto update)
     {
         DispatcherQueue.TryEnqueue(() => ApplySectionUpdate(update));
+    }
+
+    /// <summary>
+    /// Called when the scroll viewport changes size (window resize, nav pane toggle, DPI change).
+    /// Uses the viewport width, not Root.ActualWidth, because Root is a StackPanel whose width
+    /// can be content-driven inside a ScrollViewer.
+    /// </summary>
+    private void OnViewportSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var width = ViewportWidth();
+        if (width <= 0) return;
+        var n = CardLayout.Fit(width - CardLayout.ContentPadding);
+        if (n == _lastVisibleCount) return;
+        _lastVisibleCount = n;
+        UpdateAllStrips(n);
+    }
+
+    /// <summary>
+    /// Called once after first layout pass so the initial count is correct.
+    /// </summary>
+    private void OnHomePageLoaded(object sender, RoutedEventArgs e)
+    {
+        var width = ViewportWidth();
+        if (width <= 0) return;
+        var n = CardLayout.Fit(width - CardLayout.ContentPadding);
+        _lastVisibleCount = n;
+        UpdateAllStrips(n);
+    }
+
+    private double ViewportWidth()
+    {
+        var width = Scroller.ViewportWidth;
+        if (width <= 0) width = this.ActualWidth;
+        if (width <= 0) width = Root.ActualWidth;
+        return width;
+    }
+
+    private void UpdateAllStrips(int visibleCount)
+    {
+        foreach (var (key, body) in _sectionBodies)
+        {
+            // "New From Your Artists" is a wide 16:9 grid, not a 120 px square-card strip.
+            if (key == "pinned_new_tracks") continue;
+            foreach (var child in body.Children)
+            {
+                if (child is HorizontalStrip strip)
+                {
+                    CardStrip.SetVisibleCards(strip, visibleCount);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Cards to render before the first layout pass has set <see cref="_lastVisibleCount"/>.
+    /// </summary>
+    private int EffectiveVisibleCount()
+    {
+        if (_lastVisibleCount > 0) return _lastVisibleCount;
+        return CardLayout.Fit(ViewportWidth() - CardLayout.ContentPadding);
     }
 
     private void EnsureSectionContainers()
@@ -235,7 +292,6 @@ public sealed partial class HomePage : Page
 
     private void ApplySectionUpdate(HomeFeedSectionUpdateDto update)
     {
-        // Fix #3: skip stale events from an older load cycle.
         if (update.LoadVersion != 0 && update.LoadVersion < _loadVersion) return;
         if (_sectionAt.TryGetValue(update.Key, out var latestAt) && update.At < latestAt) return;
         _sectionAt[update.Key] = update.At;
@@ -277,13 +333,12 @@ public sealed partial class HomePage : Page
             switch (key)
             {
                 case "recently_played":
-                    InsertRowInto(body, 0, "Recently Played", items, withCreate: false);
+                    InsertRowInto(body, "recently_played", items, withCreate: false);
                     break;
                 case "browse":
                     RenderSectionIntoBody(body, section.Title, items);
                     break;
                 default:
-                    // pinned_* keys: render as rows or grid sections
                     var title = section.Type switch
                     {
                         "pinned_artists" => "Artists",
@@ -298,15 +353,23 @@ public sealed partial class HomePage : Page
                     }
                     else
                     {
-                        RenderRowIntoBody(body, title, items, withCreate: key == "pinned_playlists");
+                        RenderRowIntoBody(body, key, items, withCreate: key == "pinned_playlists");
                     }
                     break;
             }
         }
     }
 
-    private void RenderRowIntoBody(StackPanel body, string title, IReadOnlyList<MediaCard> allCards, bool withCreate)
+    private void RenderRowIntoBody(StackPanel body, string sourceKey, IReadOnlyList<MediaCard> allCards, bool withCreate)
     {
+        var title = sourceKey switch
+        {
+            "recently_played" => "Recently Played",
+            "pinned_artists" => "Artists",
+            "pinned_playlists" => "Your Playlists",
+            "pinned_tracks" => "Your Tracks",
+            _ => sourceKey,
+        };
         var header = new Grid { ColumnSpacing = 8 };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -350,12 +413,12 @@ public sealed partial class HomePage : Page
             body.Children.Add(createRow);
         }
 
-        body.Children.Add(CardStrip.Build(allCards.Take(MaxRowItems), MediaGrid.DefaultOpen));
+        body.Children.Add(CardStrip.Build(allCards, MediaGrid.DefaultOpen, EffectiveVisibleCount()));
     }
 
-    private void InsertRowInto(StackPanel body, int index, string title, IReadOnlyList<MediaCard> allCards, bool withCreate, string sourceKey = "", Func<Task<MediaCard[]>>? reload = null)
+    private void InsertRowInto(StackPanel body, string sourceKey, IReadOnlyList<MediaCard> allCards, bool withCreate)
     {
-        RenderRowIntoBody(body, title, allCards, withCreate);
+        RenderRowIntoBody(body, sourceKey, allCards, withCreate);
     }
 
     private void RenderSectionIntoBody(StackPanel body, string title, IEnumerable<MediaCard> items)
@@ -366,7 +429,7 @@ public sealed partial class HomePage : Page
             FontSize = 20,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
         });
-        body.Children.Add(CardStrip.Build(items, MediaGrid.DefaultOpen));
+        body.Children.Add(CardStrip.Build(items, MediaGrid.DefaultOpen, EffectiveVisibleCount()));
     }
 
     private void RenderGridSectionIntoBody(StackPanel body, string title, IEnumerable<MediaCard> items)
@@ -379,57 +442,6 @@ public sealed partial class HomePage : Page
         });
         body.Children.Add(MediaGrid.BuildGrid(items.ToArray(), MediaGrid.DefaultOpen));
     }
-
-    private async Task<(HomeFeedSectionDto[] Sections, List<MediaCard> Playlists, List<MediaCard> Artists)> LoadCardsAsync()
-    {
-        var pinnedTask = App.Services.Api.GetHomeFeedSectionsAsync(["pinned_artists", "pinned_playlists"]);
-        var localTask = App.Services.Api.GetUserPlaylistsAsync();
-        var ytPlaylistsTask = App.Services.Api.GetUserYoutubePlaylistsAsync();
-        var subscriptionsTask = App.Services.Api.GetUserYoutubeSubscriptionsAsync();
-        await Task.WhenAll(pinnedTask, localTask, ytPlaylistsTask, subscriptionsTask);
-
-        // Flatten pinned sections from updates
-        HomeFeedSectionDto[] sections = [];
-        var pinnedUpdates = await pinnedTask;
-        if (pinnedUpdates?.Updates is not null)
-        {
-            foreach (var update in pinnedUpdates.Updates)
-            {
-                if (update.Status == "ready" && update.Sections is not null)
-                    sections = [.. sections, .. update.Sections];
-            }
-        }
-
-        var localPlaylists = await localTask ?? [];
-        var ytPlaylists = await ytPlaylistsTask ?? [];
-        var subscriptions = await subscriptionsTask ?? [];
-
-        var pinnedArtists = CardsFromSections(sections, "pinned_artists");
-        var pinnedPlaylists = CardsFromSections(sections, "pinned_playlists");
-
-        var playlists = Merge(
-            pinnedPlaylists,
-            ytPlaylists.Select(MediaCard.FromPlaylist),
-            localPlaylists.Select(MediaCard.FromPlaylist));
-        var artists = Merge(pinnedArtists, subscriptions.Select(MediaCard.FromArtist));
-
-        return (sections, playlists, artists);
-    }
-
-    private async Task<MediaCard[]> LoadMergedPlaylistsAsync()
-    {
-        var (_, playlists, _) = await LoadCardsAsync();
-        return playlists.ToArray();
-    }
-
-    private async Task<MediaCard[]> LoadMergedArtistsAsync()
-    {
-        var (_, _, artists) = await LoadCardsAsync();
-        return artists.ToArray();
-    }
-
-    private static MediaCard[] CardsFromSections(HomeFeedSectionDto[] sections, string type)
-        => sections.FirstOrDefault(s => s.Type == type) is { } section ? CardsFromSection(section) : [];
 
     private static MediaCard[] CardsFromSection(HomeFeedSectionDto section)
     {
@@ -452,98 +464,6 @@ public sealed partial class HomePage : Page
             .Where(c => c is not null)
             .Cast<MediaCard>()
             .ToArray();
-    }
-
-    private static List<MediaCard> Merge(params IEnumerable<MediaCard>[] groups)
-    {
-        var result = new List<MediaCard>();
-        var seen = new HashSet<string>();
-        foreach (var group in groups)
-        {
-            foreach (var card in group)
-            {
-                if (seen.Add(EntryFormat.Build(card.Source, card.Type, card.Id)))
-                {
-                    result.Add(card);
-                }
-            }
-        }
-        return result;
-    }
-
-    private void RenderRow(string title, IReadOnlyList<MediaCard> allCards, bool withCreate, string sourceKey = "", Func<Task<MediaCard[]>>? reload = null)
-    {
-        InsertRow(Root.Children.Count, title, allCards, withCreate, sourceKey, reload);
-    }
-
-    private int InsertRow(int index, string title, IReadOnlyList<MediaCard> allCards, bool withCreate, string sourceKey = "", Func<Task<MediaCard[]>>? reload = null)
-    {
-        var start = index;
-        var header = new Grid { ColumnSpacing = 8 };
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.Children.Add(new TextBlock
-        {
-            Text = title,
-            FontSize = 20,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-
-        StackPanel? createRow = null;
-        if (withCreate)
-        {
-            createRow = BuildCreateRow();
-        }
-
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        if (withCreate)
-        {
-            var plusButton = new Button
-            {
-                Content = new FontIcon { Glyph = "\uE710" },
-                Padding = new Thickness(10, 6, 10, 6),
-            };
-            plusButton.Click += (_, _) =>
-            {
-                if (createRow is null) return;
-                createRow.Visibility = createRow.Visibility == Visibility.Visible
-                    ? Visibility.Collapsed
-                    : Visibility.Visible;
-            };
-            actions.Children.Add(plusButton);
-        }
-        if (allCards.Count > MaxRowItems)
-        {
-            var cards = allCards.ToArray();
-            var seeAll = new Button
-            {
-                Content = "See all",
-                Padding = new Thickness(10, 6, 10, 6),
-            };
-            seeAll.Click += (_, _) =>
-                ShellPage.MainFrame?.Navigate(typeof(CollectionPage), new CollectionNav(title, cards, sourceKey, reload));
-            actions.Children.Add(seeAll);
-        }
-        Grid.SetColumn(actions, 1);
-        header.Children.Add(actions);
-        Root.Children.Insert(index++, header);
-
-        if (createRow is not null)
-        {
-            Root.Children.Insert(index++, createRow);
-        }
-
-        Root.Children.Insert(index, CardStrip.Build(allCards.Take(MaxRowItems), MediaGrid.DefaultOpen));
-        return start;
-    }
-
-    private void RemoveFrom(int start)
-    {
-        while (Root.Children.Count > start)
-        {
-            Root.Children.RemoveAt(Root.Children.Count - 1);
-        }
     }
 
     private StackPanel BuildCreateRow()
@@ -591,27 +511,5 @@ public sealed partial class HomePage : Page
             }
         };
         return createRow;
-    }
-
-    private void RenderSection(string title, IEnumerable<MediaCard> items)
-    {
-        Root.Children.Add(new TextBlock
-        {
-            Text = title,
-            FontSize = 20,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-        });
-        Root.Children.Add(CardStrip.Build(items, MediaGrid.DefaultOpen));
-    }
-
-    private void RenderGridSection(string title, IEnumerable<MediaCard> items)
-    {
-        Root.Children.Add(new TextBlock
-        {
-            Text = title,
-            FontSize = 20,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-        });
-        Root.Children.Add(MediaGrid.BuildGrid(items.ToArray(), MediaGrid.DefaultOpen));
     }
 }

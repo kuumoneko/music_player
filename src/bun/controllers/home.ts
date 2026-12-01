@@ -165,6 +165,15 @@ export async function getHomePlaylists(player: Player, pin: string[]): Promise<P
         if (item.source === MusicSource.Local) return getPlaylist(item.id, true);
         return player.youtubeDataAPI.fetchPlaylist(item.id, true).catch(() => null);
     }));
+    // Also include YouTube playlists from the stored youtubePlaylists field
+    const ytPlaylists = getUserData("youtubePlaylists") ?? [];
+    const pinnedYtIds = new Set(playlistPins.filter((item: Pin) => item.source === MusicSource.Youtube).map((item: Pin) => item.id));
+    // Add YouTube playlists that aren't already in the pin
+    for (const pl of ytPlaylists) {
+        if (!pinnedYtIds.has(pl.id)) {
+            results.push(pl);
+        }
+    }
     return results.filter((p): p is Playlist => p !== null);
 }
 
