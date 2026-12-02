@@ -38,6 +38,55 @@ let homeDataCachePin: string | null = null;
 let homeDataCacheAt: number = 0;
 const HOME_DATA_CACHE_MS = 30_000;
 
+// ── Per-section TTL cache (Stale-While-Revalidate) ──
+// Reduces redundant network calls on tab switches within TTL window.
+
+const SECTION_TTL: Record<HomeFeedSectionKey, number> = {
+    recently_played: 30_000,
+    pinned_artists: 60_000,
+    pinned_playlists: 60_000,
+    pinned_tracks: 60_000,
+    browse: 300_000,
+    pinned_new_tracks: 30_000,
+};
+
+interface SectionCacheEntry {
+    sections: HomeFeedSection[];
+    at: number;
+}
+
+const sectionCache = new Map<string, SectionCacheEntry>();
+
+function sectionCacheKey(sectionKey: HomeFeedSectionKey, pin: string): string {
+    return `${sectionKey}:${pin}`;
+}
+
+function getSectionCache(sectionKey: HomeFeedSectionKey, pin: string): HomeFeedSectionUpdate | null {
+    const key = sectionCacheKey(sectionKey, pin);
+    const entry = sectionCache.get(key);
+    if (!entry) return null;
+    const ttl = SECTION_TTL[sectionKey];
+    const age = Date.now() - entry.at;
+    if (age >= ttl * 2) return null; // expired — caller should fetch fresh
+    if (age >= ttl) return null; // stale — caller should revalidate in background
+    return {
+        key: sectionKey,
+        status: "ready",
+        sections: entry.sections,
+        at: entry.at,
+        loadVersion: _currentLoadVersion,
+    };
+}
+
+function setSectionCache(sectionKey: HomeFeedSectionKey, pin: string, sections: HomeFeedSection[]): void {
+    const key = sectionCacheKey(sectionKey, pin);
+    sectionCache.set(key, { sections, at: Date.now() });
+}
+
+function clearSectionCache(): void {
+    sectionCache.clear();
+}
+
 interface ProgressiveFeedState {
     sections: Partial<Record<HomeFeedSectionKey, HomeFeedSection[]>>;
     status: Partial<Record<HomeFeedSectionKey, HomeFeedSectionStatus>>;
@@ -111,6 +160,7 @@ export function notifyHomeChanged() {
     homeDataCache = null;
     homeDataCachePin = null;
     homeDataCacheAt = 0;
+    clearSectionCache();
     writeUserDatas({ homeFeedProgressive: undefined });
     emitDataChanged?.("homeFeed");
 }
@@ -122,6 +172,7 @@ export function clearHomeCaches() {
     homeDataCachePin = null;
     homeDataCacheAt = 0;
     recentCache = null;
+    clearSectionCache();
     writeUserDatas({ homeFeedProgressive: undefined });
 }
 
@@ -284,8 +335,8 @@ export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Pl
         return { updates: emptyUpdates };
     }
 
-    const key = pinKey(pin);
-    let state = progressiveFeeds.get(key);
+    const pinStr = pinKey(pin);
+    let state = progressiveFeeds.get(pinStr);
     if (!state) {
         const persisted = readPersistedProgressive(pin);
         state = persisted ?? { sections: {}, status: {}, errors: {}, jobs: {}, sharedUpdates: [], at: Date.now(), generation: _homeFeedGeneration };
@@ -294,14 +345,29 @@ export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Pl
         for (const k of ALL_PROGRESSIVE_KEYS) {
             if (!(k in state.status)) state.status[k] = "pending";
         }
-        progressiveFeeds.set(key, state);
+        progressiveFeeds.set(pinStr, state);
     }
 
     const updates: HomeFeedSectionUpdate[] = [];
     const loadJobs: Partial<Record<HomeFeedSectionKey, Promise<void>>> = {};
 
     for (const k of keys) {
-        if (k === "recently_played") {
+        // ── Section TTL cache check ──
+        const cached = getSectionCache(k, pinStr);
+        if (cached) {
+            // Fresh cache — return immediately, no network job needed.
+            updates.push(cached);
+            continue;
+        }
+
+        // Stale cache (ttl <= age < ttl*2): return stale data + revalidate in background.
+        const staleEntry = sectionCache.get(sectionCacheKey(k, pinStr));
+        if (staleEntry) {
+            updates.push({
+                key: k, status: "ready", sections: staleEntry.sections, at: staleEntry.at, loadVersion: _currentLoadVersion,
+            });
+            // Fall through to start revalidation job below.
+        } else if (k === "recently_played") {
             // recently_played is not progressive; load directly.
             loadJobs[k] = (async () => {
                 try {
@@ -311,6 +377,7 @@ export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Pl
                     const secs = section ? [section] : [];
                     const upd: HomeFeedSectionUpdate = { key: k, status: "ready", sections: secs, at: Date.now(), loadVersion: _currentLoadVersion };
                     updates.push(upd);
+                    setSectionCache(k, pinStr, secs);
                     emitSectionUpdate?.(upd);
                 } catch (err) {
                     // Guard: skip if notifyHomeChanged() invalidated this generation.
@@ -331,6 +398,10 @@ export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Pl
             // First caller for this key — initialize sharedUpdates and start the job.
             state.sharedUpdates = [updates];
             loadJobs[k] = (async () => {
+                // Defer heavy network keys so fast local sections flush first.
+                if (k === "browse" || k === "pinned_new_tracks") {
+                    await new Promise<void>(resolve => setTimeout(resolve, 100));
+                }
                 try {
                     let secs: HomeFeedSection[] = [];
                     if (k === "browse") {
@@ -342,6 +413,7 @@ export async function getHomeFeedSections(keys: HomeFeedSectionKey[], player: Pl
                     // Guard: skip if notifyHomeChanged() invalidated this generation.
                     if (state.generation !== _homeFeedGeneration) return;
                     state.sections[k] = secs;
+                    setSectionCache(k, pinStr, secs);
                     state.status[k] = "ready";
                     delete state.errors[k];
                     state.at = Date.now();
