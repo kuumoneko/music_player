@@ -844,7 +844,7 @@ export class YoutubeDataAPI {
                 return thisArtist;
             }
 
-            const { data, error, notModified, etag } = await this.fetch<any>("channels", { part: "snippet", fields: "items(id,snippet(title,channelId,thumbnails))", id }, false, 2, !forceRefresh && cached && cached.tracks.length > 0 ? cached.etag : undefined);
+            const { data, error, notModified, etag } = await this.fetch<any>("channels", { part: "snippet", fields: "items(id,snippet(title,thumbnails))", id }, false, 2, !forceRefresh && cached && cached.tracks.length > 0 ? cached.etag : undefined);
             if (notModified && cached) {
                 writeLogs([{ type: "info", message: `DataAPI fetchArtist: ${id} unchanged (304), serving cached artist` }]);
                 return cached;
