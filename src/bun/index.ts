@@ -29,6 +29,7 @@ import { recordPlayed } from "./lib/history.ts";
 import { isValidContextEntry } from "./lib/nextfrom.ts";
 import { isPermanentUnavailable } from "./lib/unavailable.ts";
 import { notifyHomeChanged, setHomeEmitDataChanged, setHomeEmitSectionUpdate } from "./controllers/home.ts";
+import { ytSession } from "./music/youtube/session.ts";
 // --- Config ---
 const APP_ROOT = resolve("./");
 const appArgs = parseAppArgs(process.argv);
@@ -495,7 +496,7 @@ player.player?.on("ended", async () => {
 	const repeat = getUserData("repeat");
 	const manualEmpty = queueManager.getManualQueue().length === 0;
 	const cur = getUserData("currentPlaying");
-	if (repeat === Repeat.All && manualEmpty) {
+	if ((repeat === Repeat.One || repeat === Repeat.All) && manualEmpty) {
 		const nextfrom = (getUserData("nextfrom") ?? "") as string;
 		const isLone = !nextfrom || nextfrom.split(":")[1] === MusicType.Track;
 		if (!isLone) {
@@ -547,6 +548,11 @@ try {
 } catch (e) {
 	startupError(`Failed to create RPC handlers: ${e instanceof Error ? e.message : String(e)}`);
 }
+
+// Warm YouTube InnerTube session during boot so first Home Feed request doesn't
+// block on resolveApiKey() + fetchConfig() (200–500ms). Fire-and-forget:
+// failures are non-fatal; the session will retry on first real API call.
+void ytSession.ensure().catch(() => {});
 
 // --- Cleanup local-only resources ---
 if (!isLocal) {

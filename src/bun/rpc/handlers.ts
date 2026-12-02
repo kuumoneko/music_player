@@ -309,7 +309,9 @@ export function createRpcHandlers(ctx: RpcContext) {
       }]);
 
       current.time = 0;
-      user.repeat = user.repeat === Repeat.Disable ? Repeat.Disable : Repeat.All;
+      // Search, new tracks, recently played: loop the file like Repeat.One.
+      // If user already set Repeat.All or Repeat.One, keep their choice.
+      user.repeat = user.repeat === Repeat.Disable ? Repeat.One : Repeat.All;
 
       // Guard before ANY state mutation: a newer selection supersedes this play.
       if (intent !== playIntentSeq) return null;
