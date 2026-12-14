@@ -41,8 +41,43 @@ export class QueueManager {
   private manualQueue: string[] = [];
   private contextCache: PlaybackContextCache | null = null;
   private contextQueue: string[] = [];
+  /** Served-track IDs in the current shuffle cycle. */
+  private consumedIds = new Set<string>();
+  private lastServedId = "";
 
-  /** Hydrate once from sqlite: `manualQueue` wins, legacy `playQueue` is the fallback. */
+  private resetConsumed() {
+    this.consumedIds.clear();
+    this.lastServedId = "";
+  }
+  private markConsumed(id: string) {
+    this.consumedIds.add(id);
+  }
+  private isConsumed(id: string): boolean {
+    return this.consumedIds.has(id);
+  }
+  /** Returns true when every track in the current cache has been served. */
+  private areAllConsumed(): boolean {
+    if (!this.contextCache) return true;
+    const total = this.contextCache.orderedTracks.length;
+    return this.consumedIds.size >= total - 1; // -1 accounts for current track not yet consumed
+  }
+  private entryForTrack(t: Track): string {
+    return (t.source ?? MusicSource.Youtube) + ":" + MusicType.Track + ":" + t.id;
+  }
+  /** Public API to check if all tracks in the current cycle have been served. */
+  public areAllServed(): boolean {
+    return this.areAllConsumed();
+  }
+  /** Mark a track as served from the context queue. */
+  public markServed(id: string): void {
+    this.markConsumed(id);
+  }
+  /** Reset consumed-IDs and reshuffle for a repeat-all rollover. */
+  public async resetAndReshuffle(nextfrom: string, currentId: string, opts?: { excludeLastId?: string }): Promise<string[]> {
+    this.resetConsumed();
+    return await this.rebuildContext(nextfrom, currentId, { ...opts, excludeLastId: opts?.excludeLastId || currentId });
+  }
+
   loadManualQueue() {
     const stored = (getUserData("manualQueue") ?? getUserData("playQueue") ?? []) as string[];
     this.manualQueue = stored.filter((e) => typeof e === "string" && e.split(":").length === 3);
@@ -58,10 +93,6 @@ export class QueueManager {
     writeUserData("playQueue", this.manualQueue);
   }
 
-  /**
-   * Replace Tier 1 and persist. Used by play() resets and by the `playing`
-   * auto-consume path; never call this from shuffle/repeat code.
-   */
   setManualQueue(entries: string[]) {
     this.manualQueue = [...new Set(entries)];
     this.persistManualQueue();
@@ -83,7 +114,6 @@ export class QueueManager {
     if (next.length !== this.manualQueue.length) this.setManualQueue(next);
   }
 
-  /** True when the entry describing `id` is at the head of Tier 1. */
   consumeManual(id: string): boolean {
     if (this.manualQueue.length === 0) return false;
     if (!this.manualQueue[0].endsWith(`:${id}`)) return false;
@@ -92,42 +122,36 @@ export class QueueManager {
     return true;
   }
 
-  /** Previous-button return stack: current track goes to the front of Tier 1. */
   pushPrevious(entry: string) {
     this.manualQueue = [entry, ...this.manualQueue];
     this.persistManualQueue();
   }
 
-  /** `source:type:id` for a stored track id; null when the row is gone. */
   entryForId(id: string): string | null {
     if (id.includes(":")) return id;
     const row = getTracks([resolveId(id)])[0];
     if (!row) return null;
-    return `${row.source}:${MusicType.Track}:${row.id}`;
+    return (row.source as string) + ":" + MusicType.Track + ":" + row.id;
   }
 
   getContextQueue(): string[] {
     return this.contextQueue;
   }
 
-  /** Bounded snapshot for the `upcoming` half of `queueChanged`. */
-  getUpcoming(limit = 100): string[] {
+  getUpcoming(limit: number = 100): string[] {
     return this.contextQueue.slice(0, limit);
   }
 
-  /**
-   * Fetch (or refresh) the context for `nextfrom`. Ordering:
-   * playlist -> position ASC (API order), fallback addedAt ASC (oldest first);
-   * artist/uploads -> releasedDate DESC (newest first, already sorted upstream).
-   * Capped at MAX_CONTEXT_TRACKS; extra pages are hydrated lazily by 3.4.
-   */
-  async ensureContext(nextfrom: string, force = false): Promise<PlaybackContextCache | null> {
+  async ensureContext(nextfrom: string, force: boolean = false): Promise<PlaybackContextCache | null> {
     const now = Date.now();
     if (!force && this.contextCache && this.contextCache.nextfrom === nextfrom &&
         now - this.contextCache.fetchedAt < CONTEXT_CACHE_TTL_MS) {
       return this.contextCache;
     }
-    const [source, type, id] = nextfrom.split(":");
+    const parts = nextfrom.split(":");
+    const source = parts[0];
+    const type = parts[1];
+    const id = parts[2];
     if (!source || !type || !id || type === MusicType.Track) {
       this.contextCache = null;
       return null;
@@ -160,10 +184,10 @@ export class QueueManager {
     if (!nextfrom || this.contextCache?.nextfrom === nextfrom) {
       this.contextCache = null;
       this.contextQueue = [];
+      this.resetConsumed();
     }
   }
 
-  /** Append the next page of `orderedTracks`; shuffles the page when shuffle is on. */
   private hydratePage(shuffleIt: boolean): string[] {
     const cache = this.contextCache;
     if (!cache) return [];
@@ -175,28 +199,48 @@ export class QueueManager {
     const page = cache.orderedTracks.slice(cache.hydratedCount, end);
     cache.hydratedCount = end;
     cache.nextPageToken = end < cache.orderedTracks.length ? `hydrate:${end}` : null;
-    const entries = page
-      .map((t) => `${t.source ?? MusicSource.Youtube}:${MusicType.Track}:${t.id}`)
-      .filter((e) => !this.contextQueue.includes(e));
+    const entries = page.map((t) => this.entryForTrack(t)).filter((e) => !this.contextQueue.includes(e));
     if (shuffleIt) shuffleArray(entries);
     return entries;
   }
 
-  /** Refill Tier 2 when it runs thin; cheap no-op while the window is healthy. */
   async refillContext(emitToFrontend?: (message: string, payload: any) => void) {
     const cache = this.contextCache;
     if (!cache || this.manualQueue.length > 0) return;
     if (this.contextQueue.length > CONTEXT_REFILL_THRESHOLD) return;
     if (!cache.nextPageToken) return;
-    const added = this.hydratePage(getUserData("shuffle") === Shuffle.Enable);
+    // For shuffle mode: mark the refilled entries as consumed too.
+    const isShuffleActive = getUserData("shuffle") === Shuffle.Enable;
+    const added = this.hydratePage(isShuffleActive);
     if (added.length === 0) return;
+    if (isShuffleActive && cache.orderedTracks.length > 0) {
+      // Mark the refilled entries' IDs so they're tracked in the cycle.
+      const newStart = cache.hydratedCount - CONTEXT_PAGE_SIZE;
+      const freshEnd = Math.min(newStart + CONTEXT_PAGE_SIZE, cache.orderedTracks.length);
+      for (let j = newStart; j < Math.min(freshEnd, cache.orderedTracks.length); j++) {
+        const t = cache.orderedTracks[j];
+        if (t && !this.isConsumed(t.id)) {
+          this.markConsumed(t.id);
+        }
+      }
+      // Also mark all remaining tracks from the current page that are now in contextQueue
+      for (const e of added) {
+        const parts2 = e.split(":");
+        const id2 = parts2[2];
+        if (id2 && !this.isConsumed(id2)) {
+          this.markConsumed(id2);
+        }
+      }
+    }
     this.contextQueue.push(...added);
     if (emitToFrontend) this.emitQueue(emitToFrontend);
   }
 
   /**
    * Rebuild ONLY `contextQueue` (never Tier 1) for the given context.
-   * Shuffle.Enable  -> Fisher-Yates over orderedTracks excluding `currentId`.
+   * Shuffle.Enable  -> Fisher-Yates over orderedTracks excluding consumed-IDs.
+   *                    Preserves existing ordering during playback; reshuffles
+   *                    only on initial build or repeat-all rollover.
    * Shuffle.Disable -> orderedTracks after `currentId`, in natural order.
    * `excludeLastId` guarantees a repeat cycle does not restart on the same track.
    */
@@ -211,25 +255,67 @@ export class QueueManager {
       return this.contextQueue;
     }
     const shuffled = getUserData("shuffle") === Shuffle.Enable;
-    const blocked = new Set([currentId, opts.excludeLastId ?? ""].filter(Boolean));
-    let ordered = cache.orderedTracks.filter((t) => !blocked.has(t.id));
+    const blocked = new Set([currentId, opts.excludeLastId].filter(Boolean));
+    const remaining = cache.orderedTracks.filter((t) => !blocked.has(t.id));
+
     if (shuffled) {
-      shuffleArray(ordered);
+      // Mid-cycle: just mark current and keep existing queue intact.
+      if (this.consumedIds.size > 0 && !this.areAllConsumed()) {
+        this.markConsumed(currentId);
+        return this.contextQueue;
+      }
+      // Initial build or repeat-all rollover: reshuffle.
+      const pool = [...remaining];
+      const freshPool = pool.filter((t) => !this.isConsumed(t.id));
+      if (freshPool.length > 0) {
+        shuffleArray(freshPool);
+        const count = Math.min(freshPool.length, CONTEXT_PAGE_SIZE);
+        const result: string[] = [];
+        let i = 0;
+        while (i < count) {
+          const t = freshPool[i];
+          this.markConsumed(t.id);
+          result.push(this.entryForTrack(t));
+          i++;
+        }
+        this.contextQueue = result;
+      } else {
+        // All consumed — reset and reshuffle everything.
+        this.resetConsumed();
+        const fresh = [...remaining];
+        shuffleArray(fresh);
+        const count = Math.min(fresh.length, CONTEXT_PAGE_SIZE);
+        const result: string[] = [];
+        for (let j = 0; j < count; j++) {
+          const t = fresh[j];
+          this.markConsumed(t.id);
+          result.push(this.entryForTrack(t));
+        }
+        this.contextQueue = result;
+      }
     } else {
+      // Non-shuffle: advance past currentId as before.
       const start = cache.indexById.get(currentId);
-      ordered = start === undefined
-        ? ordered
+      const afterCurrent = start === undefined
+        ? remaining
         : cache.orderedTracks.slice(start + 1).filter((t) => !blocked.has(t.id));
+      for (const t of afterCurrent) {
+        this.markConsumed(t.id);
+      }
+      const hydrated = Math.min(CONTEXT_PAGE_SIZE, afterCurrent.length);
+      const hadToken = !!cache.nextPageToken;
+      const newToken = afterCurrent.length > hydrated
+        ? `hydrate:${String(hydrated)}`
+        : null;
+      if (hadToken || newToken) {
+        cache.hydratedCount = Math.min(CONTEXT_PAGE_SIZE, cache.orderedTracks.length);
+        cache.nextPageToken = newToken;
+      }
+      this.contextQueue = afterCurrent.slice(0, hydrated).map((t) => this.entryForTrack(t));
     }
-    cache.hydratedCount = Math.min(CONTEXT_PAGE_SIZE, cache.orderedTracks.length);
-    cache.nextPageToken = ordered.length > cache.hydratedCount ? `hydrate:${cache.hydratedCount}` : null;
-    this.contextQueue = ordered
-      .slice(0, cache.hydratedCount)
-      .map((t) => `${t.source ?? MusicSource.Youtube}:${MusicType.Track}:${t.id}`);
     return this.contextQueue;
   }
 
-  /** Shuffle toggle path: RAM only, no network, no Tier 1 mutation. */
   async toggleShuffle(enabled: boolean, currentId: string) {
     if (this.manualQueue.length > 0) return;
     const nextfrom = (getUserData("nextfrom") ?? "") as string;
@@ -240,7 +326,7 @@ export class QueueManager {
     }
     const shuffled = enabled;
     const rest = this.contextCache.orderedTracks.filter(
-      (t) => t.id !== currentId && t.id !== this.contextCache?.lastServedId,
+      (t) => t.id !== currentId && t.id !== this.lastServedId,
     );
     if (shuffled) {
       shuffleArray(rest);
@@ -252,13 +338,15 @@ export class QueueManager {
     }
     this.contextQueue = rest
       .slice(0, Math.max(this.contextCache.hydratedCount, CONTEXT_PAGE_SIZE))
-      .map((t) => `${t.source ?? MusicSource.Youtube}:${MusicType.Track}:${t.id}`);
+      .map((t) => this.entryForTrack(t));
   }
 
   private buildPreload(): { url: string; title: string; thumbnail: string } | null {
     const entry = this.manualQueue[0] ?? this.contextQueue[0];
     if (!entry) return null;
-    const [source, , id] = entry.split(":");
+    const parts = entry.split(":");
+    const source = parts[0];
+    const id = parts[2];
     const row = getTracks([resolveId(id)])[0];
     if (!row) return null;
     return {
@@ -268,7 +356,6 @@ export class QueueManager {
     };
   }
 
-  /** Keep mpv at [current, optional preload]. Safe to call on every event. */
   async syncPreload() {
     await this.player.player?.setPreloadNext(this.buildPreload());
   }
@@ -288,10 +375,10 @@ export class QueueManager {
     try {
       if (source !== MusicSource.Youtube) return [];
       if (type === MusicType.Artist) {
-        return (await this.player?.youtubeDataAPI?.fetchArtist(id))?.tracks ?? [];
+        return ((await this.player?.youtubeDataAPI?.fetchArtist(id)) || {}).tracks ?? [];
       }
       if (type === MusicType.Playlist) {
-        return (await this.player?.youtubeDataAPI?.fetchPlaylist(id))?.tracks ?? [];
+        return ((await this.player?.youtubeDataAPI?.fetchPlaylist(id)) || {}).tracks ?? [];
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -300,16 +387,46 @@ export class QueueManager {
     return [];
   }
 
+  /**
+   * Called from the `queue` event on every track change.
+   * - Shuffle.Disable : always rebuilds so the cursor advances past currentId.
+   * - Shuffle.Enable  : skips rebuild while a valid context exists and we're
+   *                     mid-cycle; only rebuilds on initial build or repeat-all
+   *                     rollover (handled in the `ended` handler).
+   */
   async refillQueue(
     data: { filename: string; playing: boolean }[],
     emitToFrontend: (message: string, payload: any) => void,
   ) {
     if (!data || data.length === 0) return;
-    const current = data.find((item) => item.playing)?.filename ?? data[0]?.filename ?? "";
-    const nextfrom = (getUserData("nextfrom") ?? "") as string;
+    const current = data.find((item) => item.playing)?.filename
+      ?? data[0]?.filename
+      ?? "";
+    const nextfrom = (getUserData("nextfrom") as string | null) ?? "";
     if (!current || !nextfrom) return;
-    if (this.manualQueue.length === 0) {
-      await this.rebuildContext(nextfrom, current.split(YTB_TRACK_START)[1] ?? current);
+    if (this.manualQueue.length > 0) {
+      await this.syncPreload();
+      this.emitQueue(emitToFrontend);
+      return;
+    }
+    // Non-shuffle: rebuild to advance past currentId each time.
+    const isShuffleActive = getUserData("shuffle") === Shuffle.Enable;
+    if (!isShuffleActive) {
+      const videoId = current.includes(YTB_TRACK_START)
+        ? current.split(YTB_TRACK_START)[1]
+        : null;
+      const id = videoId ?? current.replace(/^[^:]+:/, "");
+      await this.rebuildContext(nextfrom, id);
+    } else {
+      // Shuffle: only rebuild when there's no cache yet or it's exhausted.
+      if (!this.contextCache || this.areAllConsumed()) {
+        const videoId = current.includes(YTB_TRACK_START)
+          ? current.split(YTB_TRACK_START)[1]
+          : null;
+        const id = videoId ?? current.replace(/^[^:]+:/, "");
+        await this.rebuildContext(nextfrom, id);
+      }
+      // Otherwise keep existing contextQueue intact — drain naturally.
     }
     await this.syncPreload();
     this.emitQueue(emitToFrontend);
