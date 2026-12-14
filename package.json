@@ -1,4 +1,4 @@
-﻿{
+{
     "name": "kuumoapp",
     "version": "7.6.0",
     "type": "module",
@@ -10,17 +10,22 @@
         "release": "bun ./scripts/release.ts",
         "encrypt-credentials": "bun ./scripts/encrypt-credentials.ts",
         "typecheck:bun": "bunx tsc --noEmit",
-	"typecheck:dotnet": "dotnet build app-winui/KuumoApp/KuumoApp.csproj /m:2 --no-restore -c Debug /p:GenerateAppxPackageOnBuild=false /p:WindowsAppSDKSelfContained=false /p:UseSharedCompilation=false -clp:ErrorsOnly -nologo",
+        "typecheck:dotnet": "dotnet build app-winui/KuumoApp/KuumoApp.csproj /m:2 --no-restore -c Debug /p:GenerateAppxPackageOnBuild=false /p:WindowsAppSDKSelfContained=false /p:UseSharedCompilation=false -clp:ErrorsOnly -nologo",
         "typecheck": "bun run typecheck:bun && bun run typecheck:dotnet",
         "test": "bun test tests/unit",
         "test:integration": "bun tests/manual/refresh-artist.ts",
+        "test:playback": "bun run scripts/test-full-playback.ts",
         "test:rpc": "bun run scripts/test-rpc.ts"
     },
     "dependencies": {
-        "bun": "^1.4.0"
+        "bgutils-js": "^4.0.3",
+        "bun": "^1.4.0",
+        "jsdom": "^26.0.0",
+        "youtubei.js": "^18.3.0"
     },
     "devDependencies": {
         "@types/bun": "^1.4.0",
+        "@types/jsdom": "^30.0.0",
         "dotenv": "^17.4.2",
         "typescript": "^6.0.3"
     }

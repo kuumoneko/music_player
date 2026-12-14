@@ -58,6 +58,7 @@ const appExe = resolve(
 );
 const skipBackend = process.argv.includes("--skip-backend");
 const skipWinui = process.argv.includes("--skip-winui");
+const backendOnly = process.argv.includes("--backend-only");
 const stopOnly = process.argv.includes("--stop");
 const forceTakeover = process.argv.includes("--force");
 const isTTY = process.stdin.isTTY === true;
@@ -159,7 +160,9 @@ async function runDevCycle(): Promise<boolean> {
         run("bun", ["run", "--silent", "build", "--", "--dev"], { cwd: root });
     }
 
-    if (skipWinui) {
+    if (backendOnly) {
+        console.log("[dev] backend-only mode (--backend-only): skipping WinUI build/launch");
+    } else if (skipWinui) {
         console.log("[dev] skipping WinUI build (--skip-winui)");
     } else {
         console.log("[dev] building WinUI app...");
@@ -177,36 +180,49 @@ async function runDevCycle(): Promise<boolean> {
         );
     }
 
-    if (!existsSync(appExe)) {
-        console.error(`\n[dev] exe not found: ${appExe}`);
-        process.exit(1);
+    if (!backendOnly) {
+        if (!existsSync(appExe)) {
+            console.error(`\n[dev] exe not found: ${appExe}`);
+            process.exit(1);
+        }
+
+        console.log("[dev] ensuring Start Menu shortcut with AUMID...");
+        run("dotnet", ["run", "--project", "scripts\\CheckShortcut\\CheckShortcut.csproj", "--", "write", "--aumid", "kuumo.app.dev", "--name", WINUI_DEV_SHORTCUT], { cwd: root });
+
+        const shortcutPath = resolve(startMenuProgramsDir(), `${WINUI_DEV_SHORTCUT}.lnk`);
+        if (!existsSync(shortcutPath)) {
+            console.error(`[dev] WARNING: ${shortcutPath} was not created - SMTC will fall back to a generic name`);
+        }
+
+        console.log("[dev] launching app...");
+        // Bun.spawn's `env` replaces the parent environment rather than extending it,
+        // so spread process.env first - without it the app comes up with no %APPDATA%,
+        // %LOCALAPPDATA% or %PROGRAMFILES%.
+        Bun.spawn([appExe], {
+            cwd: root,
+            env: {
+                ...process.env,
+                KUUMO_DEV: "1",
+                // Main() ignores argv, so the data dir has to travel as an env var.
+                KUUMO_DATA_DIR: dataDir,
+                KUUMO_BACKEND_DIR: resolve(root, "build"),
+                KUUMO_ASSETS_DIR: root,
+            },
+            detached: true,
+            stdio: ["ignore", "ignore", "ignore"],
+        });
+    } else {
+        console.log("[dev] launching backend directly...");
+        Bun.spawn(["bun", "run", "build/backend.js"], {
+            cwd: resolve(root, "build"),
+            env: {
+                ...process.env,
+                KUUMO_DATA_DIR: dataDir,
+            },
+            detached: true,
+            stdio: ["ignore", "pipe", "pipe"],
+        });
     }
-
-    console.log("[dev] ensuring Start Menu shortcut with AUMID...");
-    run("dotnet", ["run", "--project", "scripts\\CheckShortcut\\CheckShortcut.csproj", "--", "write", "--aumid", "kuumo.app.dev", "--name", WINUI_DEV_SHORTCUT], { cwd: root });
-
-    const shortcutPath = resolve(startMenuProgramsDir(), `${WINUI_DEV_SHORTCUT}.lnk`);
-    if (!existsSync(shortcutPath)) {
-        console.error(`[dev] WARNING: ${shortcutPath} was not created - SMTC will fall back to a generic name`);
-    }
-
-    console.log("[dev] launching app...");
-    // Bun.spawn's `env` replaces the parent environment rather than extending it,
-    // so spread process.env first - without it the app comes up with no %APPDATA%,
-    // %LOCALAPPDATA% or %PROGRAMFILES%.
-    Bun.spawn([appExe], {
-        cwd: root,
-        env: {
-            ...process.env,
-            KUUMO_DEV: "1",
-            // Main() ignores argv, so the data dir has to travel as an env var.
-            KUUMO_DATA_DIR: dataDir,
-            KUUMO_BACKEND_DIR: resolve(root, "build"),
-            KUUMO_ASSETS_DIR: root,
-        },
-        detached: true,
-        stdio: ["ignore", "ignore", "ignore"],
-    });
 
     console.log("[dev] waiting for backend endpoint...");
     const deadline = Date.now() + 20_000;
@@ -233,11 +249,11 @@ async function runDevCycle(): Promise<boolean> {
         .filter((line) => /UNHANDLED|\[theme\] .* failed|load failed|accent failed/.test(line))
         .slice(-10);
 
-    const alive = appIsRunning();
+    const alive = backendOnly ? true : appIsRunning();
 
     console.log("[dev] done:");
     console.log(`  endpoint:  ${wsUrl ?? "(not found in log)"}`);
-    console.log(`  app alive: ${alive ? "yes" : "NO"}`);
+    console.log(`  app alive: ${backendOnly ? "N/A (backend-only)" : alive ? "yes" : "NO"}`);
     if (problems.length > 0) {
         console.log("  problems:");
         for (const line of problems) console.log(`    ${line}`);
@@ -283,6 +299,7 @@ const HELP = [
     "[dev] flags:",
     "  --force        take the shared data dir over from another KuumoApp",
     "  --stop         stop a running dev session without rebuilding",
+    "  --backend-only run backend only (no WinUI build/launch)",
     "  --skip-backend --skip-winui",
 ].join("\n");
 

@@ -23,3 +23,4 @@ TODO.md
 sub_TODO.md
 /tests/manual
 .opencode/
+scripts/bench-home-feed.ts

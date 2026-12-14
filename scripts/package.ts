@@ -183,6 +183,15 @@ for (const profile of profiles) {
     mkdirSync(appBackendDir, { recursive: true });
     copyFileSync(backendJs, resolve(appBackendDir, "index.js"));
 
+    // 3a) Include external node_modules (e.g., jsdom) if present.
+    // The build script copies EXTERNAL_PKGS into build/node_modules/.
+    // We mirror this so the packaged backend can resolve them at runtime.
+    const buildNodeModules = resolve(root, "build", "node_modules");
+    const pkgNodeModules = resolve(appBackendDir, "node_modules");
+    if (existsSync(buildNodeModules)) {
+        cpSync(buildNodeModules, pkgNodeModules, { recursive: true });
+    }
+
     // bun.exe at app\ root (same dir as KuumoApp.exe)
     const bunExeSrc = resolve(root, "bin", "bun.exe");
     const bunExePath = existsSync(bunExeSrc)
@@ -249,6 +258,23 @@ for (const profile of profiles) {
         }
         run(iscc, [resolve(root, "setup.iss"), `/DMyAppVersion=${version}`, `/DMyAppBaseName=${installerBaseName(profile)}`]);
         requireDir(resolve(artifactsDir, `${installerBaseName(profile)}.exe`), "setup.exe output");
+    }
+
+    // 5a) Smoke-test: verify external node_modules made it into the payload.
+    // This checks that jsdom (and any future externals) are present in the
+    // packaged backend so they can be resolved at runtime.
+    const smokeTestNodeModules = resolve(pkgNodeModules, "jsdom");
+    if (existsSync(smokeTestNodeModules)) {
+        console.log(`[smoke-test] node_modules/jsdom present in payload (${pkgNodeModules})`);
+        // Verify the main entry point exists.
+        const apiJs = resolve(smokeTestNodeModules, "lib", "api.js");
+        if (existsSync(apiJs)) {
+            console.log(`[smoke-test] jsdom/lib/api.js present — payload looks good`);
+        } else {
+            console.warn(`[smoke-test] WARNING: jsdom/lib/api.js missing`);
+        }
+    } else {
+        console.warn(`[smoke-test] WARNING: node_modules/jsdom NOT found in payload at ${smokeTestNodeModules}`);
     }
 }
 
