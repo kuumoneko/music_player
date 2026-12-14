@@ -85,6 +85,10 @@ public sealed class RpcApi
     public Task<string[]?> RemoveYoutubeApiKeyAsync(string key) => Call<string[]?>("removeYoutubeApiKey", new { key });
     public Task<string[]?> ImportYoutubeApiKeysAsync(string[] keys) => Call<string[]?>("importYoutubeApiKeys", new { keys });
 
+    // --- PO-Token / BotGuard ---
+    public Task<PoTokenStatusDto?> GetPoTokenStatusAsync() => Call<PoTokenStatusDto?>("getPoTokenStatus");
+    public Task<bool> SetPoTokenEnabledAsync(bool enabled) => Call<bool>("setPoTokenEnabled", new { enabled });
+
     // --- Playlists ---
     public Task<PlaylistDto?> CreatePlaylistAsync(string name) => Call<PlaylistDto?>("createPlaylist", new { name });
     public Task DeletePlaylistAsync(string id) => Call<object?>("deletePlaylist", new { id });

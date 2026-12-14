@@ -14,6 +14,7 @@
                 <TextBlock Text="General" FontSize="20" FontWeight="SemiBold" Style="{StaticResource AppAccentTitleStyle}" />
                 <ToggleSwitch x:Name="QuitOnCloseSwitch" Header="Quit app on window close" Toggled="OnQuitOnCloseToggled" />
                 <ToggleSwitch x:Name="CloseToTraySwitch" Header="Close to tray" Toggled="OnCloseToTrayToggled" />
+                <ToggleSwitch x:Name="ShowMiniPlayerSwitch" Header="Show miniplayer" Toggled="OnShowMiniPlayerToggled" />
             </StackPanel>
 
             <StackPanel Spacing="8">
@@ -80,10 +81,10 @@
 
             <StackPanel Spacing="8">
                 <TextBlock Text="YouTube cookies" FontSize="20" FontWeight="SemiBold" Style="{StaticResource AppAccentTitleStyle}" />
-                <TextBlock FontSize="12" Opacity="0.7" Text="Optional. Paste the Cookie header from a signed-in youtube.com session to reduce rate-limit errors. Stored locally and never uploaded." TextWrapping="Wrap" />
+                <TextBlock FontSize="12" Opacity="0.7" Text="Required for full-length playback. YouTube limits anonymous streams to a short preview. Paste the Cookie header (or a cookies.txt export) from a signed-in youtube.com session — it must include SAPISID or __Secure-3PSID. Stored locally and never uploaded." TextWrapping="Wrap" />
                 <TextBox
                     x:Name="CookiesBox"
-                    PlaceholderText="VISITOR_INFO1_LIVE=...; YSC=..."
+                    PlaceholderText="SAPISID=...; __Secure-3PSID=...; LOGIN_INFO=..."
                     AcceptsReturn="True"
                     TextWrapping="Wrap"
                     Height="84"
@@ -93,6 +94,13 @@
                     <Button Content="Save cookies" Click="OnSaveCookiesClick" AutomationProperties.Name="Save YouTube cookies" />
                     <Button Content="Clear cookies" Click="OnClearCookiesClick" AutomationProperties.Name="Clear YouTube cookies" />
                 </StackPanel>
+            </StackPanel>
+
+            <StackPanel Spacing="8">
+                <TextBlock Text="BotGuard / PO-Token" FontSize="20" FontWeight="SemiBold" Style="{StaticResource AppAccentTitleStyle}" />
+                <TextBlock FontSize="12" Opacity="0.7" Text="Enables automatic PO-token minting for YouTube playback when no signed-in cookies are present. Uses BotGuard attestation to unlock full-length streams. Requires jsdom bundled with the app." TextWrapping="Wrap" />
+                <ToggleSwitch x:Name="PoTokenSwitch" Header="Enable BotGuard" Toggled="OnPoTokenToggled" />
+                <TextBlock x:Name="PoTokenStatusText" FontSize="12" Opacity="0.7" Text="" TextWrapping="Wrap" />
             </StackPanel>
 
             <StackPanel Spacing="8">

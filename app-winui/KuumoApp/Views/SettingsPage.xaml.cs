@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Linq;
@@ -81,13 +82,14 @@ public sealed partial class SettingsPage : Page
             var eqEnabledTask = App.Services.Api.GetUserDataAsync<bool>("equalizerEnabled");
             var quitTask = App.Services.Rpc.CallAsync<JsonElement?>("getUserData", UserDataKeys.QuitOnClose);
             var closeToTrayTask = App.Services.Rpc.CallAsync<JsonElement?>("getUserData", UserDataKeys.CloseToTray);
+            var showMiniPlayerTask = App.Services.Rpc.CallAsync<JsonElement?>("getUserData", UserDataKeys.ShowMiniPlayer);
             var themeTask = App.Services.Api.GetUserDataAsync<string>("themeMode");
             var accentTask = App.Services.Api.GetUserDataAsync<JsonElement?>("dynamicAccent");
             var ambientTask = App.Services.Api.GetUserDataAsync<JsonElement?>("ambientBg");
             var folderTask = App.Services.Api.GetUserDataAsync<string>(UserDataKeys.Folder);
             var discordTask = App.Services.Api.IsHasDiscordRpcAsync();
 
-            await Task.WhenAll(bandsTask, eqEnabledTask, quitTask, closeToTrayTask, themeTask, accentTask, ambientTask, folderTask, discordTask);
+            await Task.WhenAll(bandsTask, eqEnabledTask, quitTask, closeToTrayTask, showMiniPlayerTask, themeTask, accentTask, ambientTask, folderTask, discordTask);
 
             EqGraph.SetBands(ParseBands(bandsTask.Result));
             EqualizerSwitch.IsOn = eqEnabledTask.Result;
@@ -100,6 +102,11 @@ public sealed partial class SettingsPage : Page
             {
                 CloseToTraySwitch.IsOn = c.ValueKind == JsonValueKind.True
                     || (c.ValueKind == JsonValueKind.String && c.GetString() == "true");
+            }
+            if (showMiniPlayerTask.Result is JsonElement s)
+            {
+                ShowMiniPlayerSwitch.IsOn = s.ValueKind == JsonValueKind.True
+                    || (s.ValueKind == JsonValueKind.String && s.GetString() == "true");
             }
             var themeMode = themeTask.Result ?? "system";
             DarkThemeRadio.IsChecked = themeMode == "dark";
@@ -151,6 +158,20 @@ public sealed partial class SettingsPage : Page
             catch (Exception ex)
             {
                 AppLog.Write("settings", $"cookies load failed: {ex.Message}");
+            }
+
+            try
+            {
+                var poStatus = await App.Services.Api.GetPoTokenStatusAsync();
+                if (poStatus is not null)
+                {
+                    PoTokenSwitch.IsOn = poStatus.Enabled;
+                    UpdatePoTokenStatusText(poStatus);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("settings", $"po-token load failed: {ex.Message}");
             }
         }
         catch (Exception ex)
@@ -220,6 +241,27 @@ public sealed partial class SettingsPage : Page
             AppLog.Write("settings", $"closeToTray failed: {ex.Message}");
             ToastService.ShowError($"Close to tray failed: {ex.Message}");
             CloseToTraySwitch.IsOn = !previousState;
+        }
+    }
+
+    private async void OnShowMiniPlayerToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        var previousState = ShowMiniPlayerSwitch.IsOn;
+        try
+        {
+            await App.Services.Rpc.CallAsync<object?>("setUserData", new { key = UserDataKeys.ShowMiniPlayer, data = ShowMiniPlayerSwitch.IsOn });
+            App.ShowMiniPlayer = ShowMiniPlayerSwitch.IsOn;
+            App.ToggleMiniPlayerVisibility(ShowMiniPlayerSwitch.IsOn);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("settings", $"showMiniPlayer failed: {ex.Message}");
+            ToastService.ShowError($"Miniplayer toggle failed: {ex.Message}");
+            ShowMiniPlayerSwitch.IsOn = !previousState;
         }
     }
 
@@ -593,6 +635,50 @@ public sealed partial class SettingsPage : Page
             AppLog.Write("settings", $"cookies clear failed: {ex.Message}");
             ToastService.ShowError($"Could not clear cookies: {ex.Message}");
         }
+    }
+
+    private async void OnPoTokenToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        var previousState = PoTokenSwitch.IsOn;
+        try
+        {
+            await App.Services.Api.SetPoTokenEnabledAsync(PoTokenSwitch.IsOn);
+            var poStatus = await App.Services.Api.GetPoTokenStatusAsync();
+            if (poStatus is not null)
+            {
+                UpdatePoTokenStatusText(poStatus);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("settings", $"po-token toggle failed: {ex.Message}");
+            ToastService.ShowError($"BotGuard toggle failed: {ex.Message}");
+            PoTokenSwitch.IsOn = !previousState;
+        }
+    }
+
+    private void UpdatePoTokenStatusText(PoTokenStatusDto? status)
+    {
+        if (status is null)
+        {
+            PoTokenStatusText.Text = "Status unavailable";
+            return;
+        }
+        var parts = new List<string>();
+        parts.Add(status.Enabled ? "Enabled" : "Disabled");
+        if (!string.IsNullOrEmpty(status.LastMintAt))
+        {
+            parts.Add($"Last mint: {status.LastMintAt}");
+        }
+        if (!string.IsNullOrEmpty(status.LastError))
+        {
+            parts.Add($"Error: {status.LastError}");
+        }
+        PoTokenStatusText.Text = string.Join(" | ", parts);
     }
 
     private void OnOpenDataFolderClick(object sender, RoutedEventArgs e)

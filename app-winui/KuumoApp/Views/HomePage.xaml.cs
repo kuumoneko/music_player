@@ -1,4 +1,6 @@
 ﻿using System.Text.Json;
+using Windows.ApplicationModel;
+using Windows.Storage;
 using KuumoApp.Controls;
 using KuumoApp.Models;
 using KuumoApp.Services;
@@ -49,10 +51,8 @@ public sealed partial class HomePage : Page
         App.Services.Events.RefetchRequested += OnRefetch;
         App.Services.Events.DataChanged += OnDataChanged;
         App.Services.Events.HomeFeedSectionUpdated += OnHomeFeedSection;
-        if (App.Services.Rpc.IsConnected)
-        {
-            _ = LoadAsync();
-        }
+        // Always start loading; if RPC not yet connected, OnRpcConnected will re-trigger.
+        _ = LoadAsync();
     }
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
@@ -79,6 +79,40 @@ public sealed partial class HomePage : Page
                 _dataChangeTimer.Stop();
                 _dataChangeTimer.Start();
             }
+        }
+    }
+
+    private const string HomeFeedCacheFileName = "home_feed_cache.json";
+
+    private async Task<string?> ReadHomeFeedCacheAsync()
+    {
+        try
+        {
+            var folder = ApplicationData.Current.LocalFolder;
+            var file = await folder.GetFileAsync(HomeFeedCacheFileName);
+            var text = await FileIO.ReadTextAsync(file);
+            return text.Length > 0 ? text : null;
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (Exception ex)
+        {
+            AppLog.Write("home", $"read cache failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    private async Task WriteHomeFeedCacheAsync(HomeFeedSnapshotDto? snapshot)
+    {
+        try
+        {
+            var folder = ApplicationData.Current.LocalFolder;
+            var file = await folder.CreateFileAsync(HomeFeedCacheFileName, CreationCollisionOption.ReplaceExisting);
+            var json = JsonSerializer.Serialize(snapshot, RpcClient.Json);
+            await FileIO.WriteTextAsync(file, json);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("home", $"write cache failed: {ex.Message}");
         }
     }
 
@@ -128,9 +162,30 @@ public sealed partial class HomePage : Page
 
             EnsureSectionContainers();
 
+            // Fast path: render disk mirror immediately if RPC snapshot is stale or pending.
+            var cachedJson = await ReadHomeFeedCacheAsync();
+            if (!string.IsNullOrEmpty(cachedJson))
+            {
+                try
+                {
+                    var cached = JsonSerializer.Deserialize<HomeFeedSnapshotDto>(cachedJson, RpcClient.Json);
+                    if (cached?.Sections?.Count > 0)
+                    {
+                        ApplySnapshot(cached);
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    AppLog.Write("home", $"cache parse failed: {ex.Message}");
+                }
+            }
+
             var snapshot = await App.Services.Api.GetHomeFeedSnapshotAsync();
             if (version != _loadVersion) return;
             ApplySnapshot(snapshot);
+
+            // Save to disk for next cold start.
+            await WriteHomeFeedCacheAsync(snapshot);
 
             // Request all non-ready sections in parallel
             var pendingKeys = snapshot?.Pending ?? FeedOrder;

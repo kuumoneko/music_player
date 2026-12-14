@@ -64,6 +64,7 @@ public static class UserDataKeys
     public const string YtCookies = "ytCookies";
     public const string RecentSearches = "recentSearches";
     public const string UiState = "uiState";
+    public const string ShowMiniPlayer = "showMiniPlayer";
 }
 
 public enum Shuffle
@@ -180,3 +181,5 @@ public record ErrorDto(string Message, string? Stack = null);
 public record ShowMessageDto(string Title, string Message);
 
 public record SmtcUpdateDto(string? Title, string? Artist, string? Thumbnail, bool IsList, bool IsPlaying);
+
+public record PoTokenStatusDto(bool Enabled, string? LastMintAt, string? LastError);
