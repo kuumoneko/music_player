@@ -224,6 +224,14 @@
             rehashLocalFiles: {
                 params: null,
                 response: void
+            },
+            getPoTokenStatus: {
+                params: null,
+                response: { enabled: boolean; lastMintAt: string | null; lastError: string | null }
+            },
+            setPoTokenEnabled: {
+                params: { enabled: boolean },
+                response: boolean
             }
         },
         messages: {
@@ -419,6 +427,7 @@ export interface UserData {
     pin: string[],
     downloadQueue: string[],
     ytSignatureTimestamp: number,
+    ytPlayerId?: string,
     youtubeApiKeys: string[],
     equalizerBands: EqualizerBand[],
     equalizerEnabled: boolean,
@@ -442,6 +451,7 @@ export interface UserData {
     },
     themeMode?: "system" | "light" | "dark",
     dynamicAccent?: boolean,
+    showMiniPlayer?: boolean,
     recentSearches?: string[],
     windowSize?: { width: number, height: number, isMaximized: boolean },
     uiState?: { page: string }
@@ -457,7 +467,8 @@ export interface System {
     DiscordClientId: string,
     googleClientId?: string,
     googleClientSecret?: string,
-    youtubeApiKeys?: string[]
+    youtubeApiKeys?: string[],
+    botguardEnabled?: boolean
 }
 
 export interface EqualizerBand {

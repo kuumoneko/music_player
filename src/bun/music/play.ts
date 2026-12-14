@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { INNERTUBE_USER_AGENT } from "../../shared/constants.ts";
 import { isPermanentUnavailable } from "../lib/unavailable.ts";
 import { getNetworkState, reportNetworkFailure, reportNetworkSuccess, waitForNetworkRestored } from "../lib/network.ts";
+import { MediaProxy } from "./media-proxy.ts";
 
 /** Total wall-clock budget for a single playback recovery loop. */
 const RECOVERY_WINDOW_MS = 60_000;
@@ -39,10 +40,13 @@ export default class Play extends EventEmitter {
     private eventTimer: NodeJS.Timeout | undefined;
     private timePosTimer: NodeJS.Timeout | undefined;
     public isReady: boolean = false;
+    public lastInitError: string | null = null;
     private isFirstLoad: boolean = true;
     private isRepeat: boolean = false;
     private isPlaying: boolean = false;
     public resolveYoutubeUrl?: (videoId: string) => Promise<{ url: string | null; error?: string } | null>;
+    /** Called by the media-proxy on mid-stream 403 to force-refresh with a fresh PO-token. */
+    public refreshYoutubeUrl?: (videoId: string) => Promise<{ url: string | null; error?: string } | null>;
     private playlistUrls: string[] = [];
     private playlistIndex: number = 0;
     private loadedUrl: string = "";
@@ -66,7 +70,12 @@ export default class Play extends EventEmitter {
     public recoveryToken: number = 0;
     public pendingSeekToken: number | null = null;
     private recoveryGuardToken: number = 0;
+    /** Monotonically increasing counter for each new track load — used by the proxy to skip stale re-resolution. */
+    private proxyGeneration = 0;
     private lastAppliedLoadToken: number = 0;
+    private readonly mediaProxy = new MediaProxy();
+    /** videoId whose stream was cut off by YouTube's anonymous preview cap. */
+    private previewLimitedVideo: string | null = null;
 
     constructor(appPath: string) {
         super();
@@ -151,16 +160,20 @@ export default class Play extends EventEmitter {
             this.setEqualizer(eqEnabled ? eqBands : []);
 
             this.isReady = true;
+            void this.ensureMediaProxy();
             this.emit("ready");
         } catch (e) {
             const message = e instanceof Error ? e.message : String(e);
+            this.lastInitError = message;
+            this.isReady = false;
             writeLogs([{ type: "error", message: `Libmpv init failed: ${message}` }]);
+            this.emit("error", { error: message });
         }
     }
 
     private startEventLoop() {
         const poll = () => {
-            if (!this.isReady) return;
+            if (!this.isReady || !this.symbols) return;
             try {
                 const eventPtr = this.symbols!.mpv_wait_event(this.handle, 0);
                 if (eventPtr && eventPtr !== 0) {
@@ -177,7 +190,7 @@ export default class Play extends EventEmitter {
 
     private startTimePolling() {
         this.timePosTimer = setInterval(() => {
-            if (!this.isReady || !this.symbols) return;
+            if (!this.isReady || !this.symbols || this.lastInitError) return;
             // While a file is loading, mpv still reports the previous file's
             // time-pos; do not poll, do not touch lastTimePos, do not emit.
             if (this.isLoadingFile) return;
@@ -395,6 +408,13 @@ export default class Play extends EventEmitter {
             const errorName = this.mpvError(errorCode);
             writeLogs([{ type: "error", message: `mpv file load error: ${errorName}` }]);
             const videoId = this.isYouTubeUrl(this.playlistUrls[this.playlistIndex] ?? "");
+            if (videoId && videoId === this.previewLimitedVideo) {
+                // The proxy already reported the preview cap; do not treat this
+                // end-file as a transient network error and loop recovery.
+                this.previewLimitedVideo = null;
+                this.setPlaybackState(false, { token: this.loadToken });
+                return;
+            }
             if (videoId && this.isTransientPlaybackError(errorCode, errorName)) {
                 // Network drop or an expired 403 stream URL mid-playback:
                 // recover transparently instead of signalling "ended".
@@ -582,8 +602,9 @@ export default class Play extends EventEmitter {
             this.pendingSeekToken = token;
             this.suppressEndFile = true;
             this.command("stop");
+            const loadUrl = this.proxyMediaUrl(url, videoId);
             const ret = this.symbols
-                ? this.symbols.mpv_command_string(this.handle, S(`loadfile "${url.replace(/\\/g, "/")}" replace`))
+                ? this.symbols.mpv_command_string(this.handle, S(`loadfile "${loadUrl.replace(/\\/g, "/")}" replace`))
                 : -1;
             if (ret < 0) {
                 lastError = this.symbols ? this.mpvError(ret) : "mpv unavailable";
@@ -622,7 +643,7 @@ export default class Play extends EventEmitter {
                 try {
                     const result = await this.resolveYoutubeUrl?.(videoId);
                     if (!result?.url) continue;
-                    url = result.url;
+                    url = this.proxyMediaUrl(result.url, videoId);
                 } catch {
                     continue;
                 }
@@ -658,13 +679,59 @@ export default class Play extends EventEmitter {
         }
     }
 
+    /**
+     * Start the loopback media proxy lazily. It rewrites googlevideo "rqh=1"
+     * URLs into bounded-range streams that libmpv can actually consume.
+     */
+    private async ensureMediaProxy(): Promise<void> {
+        // Refresh the resolver on every call: `resolveYoutubeUrl` is assigned by
+        // the Player after this class is constructed, so the first (ready-time)
+        // call may observe it as undefined.
+        this.mediaProxy.setResolver((videoId) => this.resolveYoutubeUrl?.(videoId) ?? Promise.resolve(null));
+        this.mediaProxy.setRefreshHandler((videoId) => this.refreshYoutubeUrl?.(videoId) ?? Promise.resolve(null));
+        this.mediaProxy.setEventHandler((event) => {
+            if (event.kind === "preview-limit") {
+                this.previewLimitedVideo = event.videoId;
+                writeLogs([{ type: "error", message: `play: preview limit reached for ${event.videoId ?? "track"} — YouTube needs a PO token or signed-in cookies` }]);
+                this.emit("track-error", {
+                    id: event.videoId ?? (this.playlistUrls[this.playlistIndex] ?? "track"),
+                    error: "YouTube only served a preview — paste your YouTube cookies in Settings to play the full track",
+                    transient: false,
+                });
+                return;
+            }
+            writeLogs([{ type: "error", message: `media-proxy: ${event.message}${event.videoId ? ` (${event.videoId})` : ""}` }]);
+        });
+        if (this.mediaProxy.listening) return;
+        try {
+            const port = await this.mediaProxy.start();
+            writeLogs([{ type: "info", message: `play: media proxy listening on 127.0.0.1:${port}` }]);
+        } catch (e) {
+            const message = e instanceof Error ? e.message : String(e);
+            writeLogs([{ type: "error", message: `play: media proxy failed to start: ${message}` }]);
+        }
+    }
+
+    /** Wrap a resolved stream URL in the proxy when needed; passthrough otherwise. */
+    private proxyMediaUrl(url: string, videoId: string | null): string {
+        return this.mediaProxy.register(url, videoId, this.proxyGeneration);
+    }
+
     async play(urlOrPath: string, _title?: string, _thumbnail?: string) {
         this.cancelRecovery("play");
+        this.previewLimitedVideo = null;
         // Invalidate any in-flight recovery so it does not interfere with the
         // fresh load we are about to start.
         ++this.recoveryGuardToken;
         this.clearPendingRecovery();
         this.cancelFade();
+        // Bump the proxy generation — stale proxy entries skip re-resolution on
+        // mid-stream 403 when a new track is loading.
+        const gen = ++this.proxyGeneration;
+        this.mediaProxy.setActiveGeneration(gen);
+        // Unregister the previous track's loopback entry before overwriting it.
+        const prevLoaded = this.loadedUrl;
+        this.mediaProxy.unregister(prevLoaded);
         if (!this.symbols || !this.handle) {
             writeLogs([{ type: "error", message: `play: mpv not initialized, cannot play ${urlOrPath}` }]);
             this.emit("track-error", { id: _title || urlOrPath, error: "mpv not initialized", transient: false });
@@ -678,8 +745,9 @@ export default class Play extends EventEmitter {
             const result = await this.resolveYoutubeUrl?.(videoId);
             const directUrl = result?.url ?? null;
             if (directUrl) {
-                urlOrPath = directUrl;
-                this.isLiveStream = urlOrPath.includes(".m3u8") || urlOrPath.includes("/manifest/");
+                await this.ensureMediaProxy();
+                urlOrPath = this.proxyMediaUrl(directUrl, videoId);
+                this.isLiveStream = directUrl.includes(".m3u8") || directUrl.includes("/manifest/");
                 writeLogs([{ type: "info", message: `play: resolved ${videoId} to ${this.isLiveStream ? "HLS/manifest" : "audio"} URL` }]);
             } else {
                 const reason = result?.error || "This video is unavailable";
@@ -862,7 +930,7 @@ export default class Play extends EventEmitter {
                 if (videoId) {
                     const result = await this.resolveYoutubeUrl?.(videoId);
                     if (result?.url) {
-                        resolved.push({ url: result.url, original: data.url });
+                        resolved.push({ url: this.proxyMediaUrl(result.url, videoId), original: data.url });
                         return;
                     }
                     const reason = result?.error || "unavailable";
@@ -1134,5 +1202,9 @@ export default class Play extends EventEmitter {
         if (this.handle) {
             this.symbols?.mpv_terminate_destroy(this.handle);
         }
+        // Clean up any remaining proxy entry so stale URLs can't be served after
+        // the player is destroyed.
+        this.mediaProxy.unregister(this.loadedUrl);
+        this.mediaProxy.stop();
     }
 }

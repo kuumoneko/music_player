@@ -112,7 +112,11 @@ export default class Player {
         this.youtube = new Youtube();
         this.youtubeDataAPI.setYoutube(this.youtube);
         this.youtubeDataAPI.updateApiKeys(plainKeys);
-        this.player.resolveYoutubeUrl = (videoId) => this.youtube?.resolveStreamUrl(videoId) ?? Promise.resolve({ url: null, error: "Resolver unavailable" });
+        const yt = this.youtube;
+        this.player.resolveYoutubeUrl = (videoId) => yt?.resolveStreamUrl(videoId) ?? Promise.resolve({ url: null, error: "Resolver unavailable" });
+        if (yt) {
+            this.player.refreshYoutubeUrl = (videoId) => yt.refreshStreamUrl(videoId);
+        }
         await this.googleAuth.init();
         const { isLocal } = getSystemData();
         if (isLocal) {

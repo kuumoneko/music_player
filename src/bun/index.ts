@@ -170,6 +170,9 @@ let rpcServer: RpcWsServer | null = null;
 const player = new Player(userData, APP_ROOT, folder);
 try {
 	await player.init();
+	// Wire up the PO-token cache reset hook so it clears on session rotation.
+	const { initPoTokenSessionHook } = await import("./music/youtube/po-token.ts");
+	initPoTokenSessionHook(ytSession);
 } catch (e) {
 	startupError(`Failed to initialize player: ${e instanceof Error ? e.message : String(e)}`);
 }
@@ -351,6 +354,13 @@ player.player?.on("ab-loop-cleared", () => {
 });player.player?.on("exit", () => {
 	emitToFrontend("app-exit", null);
 	setTimeout(() => process.exit(0), 2000);
+});
+
+// Forward libmpv init failures to the frontend.
+player.player?.on("error", (data: { error: string } | string) => {
+  const message = typeof data === "string" ? data : String((data as any).error ?? "Unknown error");
+  emitToFrontend("error", { message: `libmpv initialization failed: ${message}` });
+  current.emitPlayerState({ isLoading: false });
 });
 
 let lastPlayStateToken = -1;

@@ -36,6 +36,9 @@ import { recordPlayed } from "../lib/history.ts";
 import db from "../db/setup.ts";
 import { decryptCredential, isEncrypted } from "../lib/crypto.ts";
 import SearchController from "../controllers/search.ts";
+import { normalizeYtCookies } from "../music/youtube/cookies.ts";
+import { ytSession } from "../music/youtube/session.ts";
+import { getPoTokenProvider } from "../music/youtube/po-token.ts";
 
 export interface RpcContext {
   player: Player;
@@ -352,9 +355,13 @@ export function createRpcHandlers(ctx: RpcContext) {
   let playerCommandChain: Promise<unknown> = Promise.resolve();
 
   function enqueuePlayerCommand<T>(label: string, fn: () => T | Promise<T>): Promise<T> {
-    // Fast path when mpv never initialized.
+    // Fast path: mpv never initialized or init failed — short-circuit to avoid
+    // silent failures where the frontend sees no feedback.
     if (!player.player?.isReady) {
-      return Promise.resolve(fn());
+      const reason = player.player?.lastInitError
+        ? `libmpv init failed: ${player.player.lastInitError}`
+        : "libmpv not yet initialized";
+      return Promise.reject(new Error(`Playback unavailable (${reason})`));
     }
     const run = playerCommandChain.then(
       () => fn(),
@@ -936,17 +943,51 @@ export function createRpcHandlers(ctx: RpcContext) {
     },
 
     setYtCookies: withErrorLogEmit("setYtCookies", async ({ cookies }: { cookies: string }) => {
-      const trimmed = cookies.trim();
-      writeUserData("ytCookies", trimmed);
-      writeLogs([{ type: "info", message: "YouTube cookies updated" }]);
-      return trimmed;
+      const normalized = normalizeYtCookies(cookies);
+      if (!normalized.header) {
+        throw new Error("No cookies found. Paste the Cookie header or a cookies.txt export from a signed-in YouTube session.");
+      }
+      if (!normalized.hasAuth) {
+        throw new Error("Those cookies are not signed in. Include SAPISID / __Secure-3PSID (export while logged in to youtube.com).");
+      }
+      writeUserData("ytCookies", normalized.header);
+      // Drop cached visitorData/PO tokens so the next resolve uses the new session.
+      ytSession.invalidate();
+      getPoTokenProvider().reset();
+      writeLogs([{ type: "info", message: `YouTube cookies updated (${normalized.count} cookies)` }]);
+      return normalized.header;
     }),
 
     clearYtCookies: async () => {
       writeUserData("ytCookies", "");
+      ytSession.invalidate();
+      getPoTokenProvider().reset();
       writeLogs([{ type: "info", message: "YouTube cookies cleared" }]);
       return "";
     },
+
+    getPoTokenStatus: async () => {
+      const system = getSystemData();
+      const enabled = system.botguardEnabled !== false; // default to true
+      const provider = getPoTokenProvider();
+      // Find the most recent cache entry to report last mint time.
+      const entries = [...provider.getCachedEntries()];
+      const lastEntry = entries.length > 0
+        ? entries.reduce((a, b) => a.lastAccessed > b.lastAccessed ? a : b)
+        : null;
+      return {
+        enabled,
+        lastMintAt: lastEntry ? new Date(lastEntry.lastAccessed).toISOString() : null,
+        lastError: null,
+      };
+    },
+
+    setPoTokenEnabled: withErrorLogEmit("setPoTokenEnabled", async ({ enabled }: { enabled: boolean }) => {
+        writeSystemData({ botguardEnabled: enabled });
+        getPoTokenProvider().setBotguardEnabled(enabled);
+        return enabled;
+      }
+    ),
 
     addToBatchQueue: async ({ source, type, id }: { source: MusicSource; type: MusicType; id: string }) => {
       const entry = `${source}:${type}:${id}`;

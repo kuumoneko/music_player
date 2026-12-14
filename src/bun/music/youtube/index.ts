@@ -1,12 +1,18 @@
 import { INNERTUBE_CLIENT_VERSION, INNERTUBE_USER_AGENT, ANDROID_CLIENT_VERSION, IOS_CLIENT_VERSION } from "../../../shared/constants.ts";
-import { ytSession } from "./session.ts";
+import { ytSession, type YtSessionData } from "./session.ts";
+import { getPoTokenProvider } from "./po-token.ts";
 import { MusicType, MusicSource, Track } from "../../../shared/types.ts";
 import { extractSearchContents, ensureHttps, extractSearchContinuationToken, extractSearchContinuationContents, parseSearchItems } from "./InnerTube/parser.ts";
 import { writeLogs } from "../../db/index.ts";
 import { withRetry } from "../../lib/retry.ts";
 import { isPermanentUnavailable } from "../../lib/unavailable.ts";
+import type { PoTokenPair } from "./botguard.ts";
+import { decipherFormat } from "./decipher.ts";
 
 const INNERTUBE_BASE = "https://www.youtube.com/youtubei/v1";
+
+/** YouTube Music web client (`WEB_REMIX`). Returns direct audio URLs with PO tokens. */
+const YTMUSIC_CLIENT_VERSION = "1.20250219.01.00";
 
 /** Player request completed but produced no usable URL (retryable). */
 class ResolveRejected extends Error {
@@ -45,36 +51,102 @@ interface YtFormat {
 }
 
 export default class Youtube {
-    private async fetchStream(videoId: string, attempt: number): Promise<ResolveResult> {
+    /**
+     * Pick the InnerTube client for this attempt.
+     *
+     * The PO-token path uses YTMUSIC (`WEB_REMIX`) first: it returns direct,
+     * deciphered audio URLs that honour the GVS PO token, so full-length
+     * playback works. `WEB`/`MWEB` are kept as fallbacks (they need
+     * signature deciphering), then IOS for a last-resort preview.
+     *
+     * Without a token but with cookies, MWEB→WEB→IOS is used. Anonymous
+     * sessions fall back to ANDROID→IOS.
+     */
+    private buildPlayerClient(session: YtSessionData, attempt: number, poToken?: PoTokenPair | null): Record<string, unknown> {
+        const base = { hl: "en", gl: "US", visitorData: session.visitorData };
+        const ios = {
+            clientName: "IOS",
+            clientVersion: IOS_CLIENT_VERSION,
+            deviceModel: "iPhone16,2",
+            osName: "iPhone",
+            osVersion: "18.5.0.0",
+            ...base,
+        };
+
+        // --- Token path: YTMUSIC → WEB → IOS ---
+        if (poToken) {
+            if (attempt === 2) {
+                return { clientName: "WEB", clientVersion: session.clientVersion, platform: "DESKTOP", ...base };
+            }
+            if (attempt >= 3) return ios;
+            return {
+                clientName: "WEB_REMIX",
+                clientVersion: YTMUSIC_CLIENT_VERSION,
+                platform: "DESKTOP",
+                ...base,
+            };
+        }
+
+        // --- Cookie path (no token): MWEB → WEB → IOS ---
+        if (session.cookies) {
+            if (attempt === 2) {
+                return { clientName: "WEB", clientVersion: session.clientVersion, platform: "DESKTOP", ...base };
+            }
+            if (attempt >= 3) return ios;
+            return { clientName: "MWEB", clientVersion: session.clientVersion, platform: "MOBILE", ...base };
+        }
+
+        // --- Anonymous fallback: ANDROID → IOS (unchanged) ---
+        if (attempt === 2) return ios;
+        return {
+            clientName: "ANDROID",
+            clientVersion: ANDROID_CLIENT_VERSION,
+            androidSdkVersion: 34,
+            ...base,
+        };
+    }
+
+    /**
+     * Appends the GVS PO token to googlevideo URLs. Only web clients honour it;
+     * native clients (IOS/ANDROID) reject the parameter.
+     */
+    private appendGvs(url: string, poToken: PoTokenPair | null | undefined, clientName: string): string {
+        if (!poToken || !url || (clientName !== "WEB" && clientName !== "MWEB" && clientName !== "WEB_REMIX")) return url;
+        if (!url.includes("googlevideo.com")) return url;
+        try {
+            const parsed = new URL(url);
+            parsed.searchParams.set("pot", poToken.gvsToken);
+            return parsed.toString();
+        } catch {
+            return url;
+        }
+    }
+
+    private async fetchStream(videoId: string, attempt: number, poToken?: PoTokenPair | null): Promise<ResolveResult> {
         const session = await ytSession.ensure();
 
-        const isIos = attempt === 2;
-        const client: Record<string, unknown> = isIos
-            ? {
-                clientName: "IOS",
-                clientVersion: IOS_CLIENT_VERSION,
-                deviceModel: "iPhone16,2",
-                osName: "iPhone",
-                osVersion: "18.5.0.0",
-                hl: "en",
-                gl: "US",
-                visitorData: session.visitorData,
-            }
-            : {
-                clientName: "ANDROID",
-                clientVersion: ANDROID_CLIENT_VERSION,
-                androidSdkVersion: 34,
-                hl: "en",
-                gl: "US",
-                visitorData: session.visitorData,
-            };
+        const client = this.buildPlayerClient(session, attempt, poToken);
+        const clientName = String((client as Record<string, unknown>)["clientName"] ?? "");
 
         const body: Record<string, unknown> = {
             videoId,
             context: { client },
+            playbackContext: {
+                contentPlaybackContext: {
+                    signatureTimestamp: session.signatureTimestamp,
+                    html5Preference: "HTML5_PREF_WANTS",
+                },
+            },
             contentCheckOk: true,
             racyCheckOk: true,
         };
+
+        // Inject PO-token when present (token path).
+        if (poToken) {
+            (body["context"] as Record<string, unknown>)["serviceIntegrityDimensions"] = {
+                poToken: poToken.playerToken,
+            };
+        }
 
         const url = new URL(`${INNERTUBE_BASE}/player`);
         url.searchParams.set("prettyPrint", "false");
@@ -86,9 +158,20 @@ export default class Youtube {
             "accept-language": "en-US,en;q=0.9",
             "user-agent": INNERTUBE_USER_AGENT,
             "origin": "https://www.youtube.com",
+            "x-youtube-client-version": String(client["clientVersion"] ?? ""),
+            "x-youtube-client-name": clientName === "WEB_REMIX" ? "67" : clientName === "MWEB" ? "2" : "1",
         };
         if (session.cookies) {
             headers["cookie"] = session.cookies;
+            // Signed-in web clients need SAPISIDHASH; without it YouTube replies
+            // "The page needs to be reloaded." instead of streaming data.
+            Object.assign(headers, ytSession.authorizationHeader("https://www.youtube.com"));
+            headers["x-origin"] = "https://www.youtube.com";
+            headers["x-goog-authuser"] = "0";
+        }
+        // Token-path header: bind the request to the visitor the token was minted for.
+        if (poToken) {
+            headers["x-goog-visitor-id"] = session.visitorData;
         }
 
         const res = await fetch(url.toString(), {
@@ -113,22 +196,27 @@ export default class Youtube {
         }
         const sd = data.streamingData;
 
-        const muxed = (sd.formats || []).filter((f: YtFormat) => f.url);
-        if (muxed.length > 0) return { url: muxed[0].url };
-
         const all = [...(sd.formats || []), ...(sd.adaptiveFormats || [])];
-        const best = all
+        const playable = all.filter((f: YtFormat) => f.url || f.signatureCipher || f.cipher);
+
+        // Prefer audio-only formats: they are smaller and higher quality for music.
+        const best = playable
             .filter((f: YtFormat) => (f.audioChannels ?? 0) > 0 && !f.width)
-            .sort((a: YtFormat, b: YtFormat) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0];
+            .sort((a: YtFormat, b: YtFormat) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0]
+            ?? playable
+                .filter((f: YtFormat) => !f.width || (f.audioChannels ?? 0) > 0)
+                .sort((a: YtFormat, b: YtFormat) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0]
+            ?? playable[0];
+
         if (best) {
-            if (best.url) return { url: best.url };
-            const cipher = best.cipher || best.signatureCipher;
-            if (cipher) {
-                const p = new URLSearchParams(cipher);
-                const baseUrl = p.get("url");
-                const sp = p.get("sp") || "signature";
-                const sig = p.get("s");
-                if (baseUrl && sig) return { url: `${baseUrl}&${sp}=${sig}` };
+            // Web clients return `signatureCipher` formats; decrypt them with the
+            // current player.js so WEB/MWEB can serve full-length streams.
+            let resultUrl = best.url ?? null;
+            if (!resultUrl && (best.signatureCipher || best.cipher)) {
+                resultUrl = await decipherFormat(best.url, best.signatureCipher, best.cipher);
+            }
+            if (resultUrl) {
+                return { url: this.appendGvs(resultUrl, poToken, clientName) };
             }
         }
 
@@ -140,35 +228,78 @@ export default class Youtube {
         return { url: null, error: "No playable format found" };
     }
 
-    async resolveStreamUrl(videoId: string): Promise<ResolveResult> {
+    async resolveStreamUrl(videoId: string, opts?: { forceToken?: boolean }): Promise<ResolveResult> {
         const MAX_ATTEMPTS = 3;
+        void opts;
+        const session = await ytSession.ensure();
+        const hasCookies = typeof session.cookies === "string" && session.cookies.length > 0;
+
+        // --- Path A: PO-token path — always tried first, with or without cookies.
+        // YouTube only serves full-length streams when a content-bound token is
+        // present; the cookie jar alone no longer unlocks playback.
+        const poToken = await getPoTokenProvider().get(videoId);
+        if (poToken) {
+            const result = await this._retryWithToken(videoId, MAX_ATTEMPTS, poToken);
+            if (result.url) return result;
+        } else {
+            writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] PO-token mint failed` }]);
+        }
+
+        // --- Path B: Signed-in cookie path (fallback when tokens are unavailable) ---
+        if (hasCookies) {
+            return await this._retryWithCookies(videoId, MAX_ATTEMPTS);
+        }
+
+        // --- Path C: Preview path (anonymous ANDROID→IOS fallback) ---
+        return await this._retryAnonymous(videoId, MAX_ATTEMPTS);
+    }
+
+    /**
+     * Force-refresh the stream URL for a video by invalidating the PO-token cache,
+     * minting a fresh token, and resolving with the new token. Falls back to the
+     * anonymous preview path if the token mint fails.
+     *
+     * Used by the media-proxy on mid-stream 403 to recover with a freshly minted
+     * PO-token pair instead of re-using a stale one from the cache.
+     */
+    async refreshStreamUrl(videoId: string): Promise<ResolveResult> {
+        const poTokenProvider = getPoTokenProvider();
+        // Invalidate cached token so the next get() does a full cold mint.
+        poTokenProvider.invalidate(videoId);
+
+        const poToken = await poTokenProvider.get(videoId);
+        if (!poToken) {
+            writeLogs([{ type: "info", message: `refreshStreamUrl [${videoId}] PO-token mint failed after invalidation` }]);
+            return { url: null, error: "Failed to mint PO-token" };
+        }
+
+        const result = await this._retryWithToken(videoId, 3, poToken);
+        if (result.url) return result;
+
+        // Fall back to anonymous path if token resolution failed.
+        return await this._retryAnonymous(videoId, 3);
+    }
+
+    private async _retryWithCookies(videoId: string, maxAttempts: number): Promise<ResolveResult> {
         let lastError: string | undefined;
         try {
             return await withRetry<ResolveResult>(async (attempt) => {
-                try {
-                    const result = await this.fetchStream(videoId, attempt);
-                    if (result.url) return result;
-                    lastError = result.error;
-                    if (result.error && isPermanentUnavailable(result.error)) {
-                        throw new PermanentResolveError(result.error);
-                    }
-                    writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] attempt ${attempt} failed, retrying...` }]);
-                    throw new ResolveRejected(result.error);
-                } catch (e) {
-                    if (e instanceof ResolveRejected || e instanceof PermanentResolveError) throw e;
-                    const msg = e instanceof Error ? e.message : String(e);
-                    writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] attempt ${attempt} threw: ${msg}` }]);
-                    lastError = msg;
-                    throw e;
+                const result = await this.fetchStream(videoId, attempt);
+                if (result.url) return result;
+                lastError = result.error;
+                if (result.error && isPermanentUnavailable(result.error)) {
+                    throw new PermanentResolveError(result.error);
                 }
+                writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] cookie attempt ${attempt} failed, retrying...` }]);
+                throw new ResolveRejected(result.error);
             }, {
-                attempts: MAX_ATTEMPTS,
+                attempts: maxAttempts,
                 baseDelayMs: 1000,
                 factor: 1,
                 jitter: 0,
                 isRetryable: (e) => !(e instanceof PermanentResolveError),
                 onRetry: async ({ attempt }) => {
-                    writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] retrying attempt ${attempt + 1}...` }]);
+                    writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] cookie retrying attempt ${attempt + 1}...` }]);
                     if (attempt >= 2) {
                         await ytSession.invalidateAndEnsure();
                     }
@@ -176,7 +307,71 @@ export default class Youtube {
             });
         } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
-            writeLogs([{ type: "error", message: `resolveStreamUrl [${videoId}] all ${MAX_ATTEMPTS} attempts failed` }]);
+            writeLogs([{ type: "error", message: `resolveStreamUrl [${videoId}] cookie path all ${maxAttempts} attempts failed` }]);
+            return { url: null, error: lastError ?? msg };
+        }
+    }
+
+    protected async _retryWithToken(videoId: string, maxAttempts: number, poToken: PoTokenPair): Promise<ResolveResult> {
+        let lastError: string | undefined;
+        try {
+            return await withRetry<ResolveResult>(async (attempt) => {
+                const result = await this.fetchStream(videoId, attempt, poToken);
+                if (result.url) return result;
+                lastError = result.error;
+                if (result.error && isPermanentUnavailable(result.error)) {
+                    throw new PermanentResolveError(result.error);
+                }
+                writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] token attempt ${attempt} failed, retrying...` }]);
+                throw new ResolveRejected(result.error);
+            }, {
+                attempts: maxAttempts,
+                baseDelayMs: 1000,
+                factor: 1,
+                jitter: 0,
+                isRetryable: (e) => !(e instanceof PermanentResolveError),
+                onRetry: async ({ attempt }) => {
+                    writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] token retrying attempt ${attempt + 1}...` }]);
+                    if (attempt >= 2) {
+                        await ytSession.invalidateAndEnsure();
+                    }
+                },
+            });
+        } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            writeLogs([{ type: "error", message: `resolveStreamUrl [${videoId}] token path all ${maxAttempts} attempts failed` }]);
+            return { url: null, error: lastError ?? msg };
+        }
+    }
+
+    private async _retryAnonymous(videoId: string, maxAttempts: number): Promise<ResolveResult> {
+        let lastError: string | undefined;
+        try {
+            return await withRetry<ResolveResult>(async (attempt) => {
+                const result = await this.fetchStream(videoId, attempt);
+                if (result.url) return result;
+                lastError = result.error;
+                if (result.error && isPermanentUnavailable(result.error)) {
+                    throw new PermanentResolveError(result.error);
+                }
+                writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] preview attempt ${attempt} failed, retrying...` }]);
+                throw new ResolveRejected(result.error);
+            }, {
+                attempts: maxAttempts,
+                baseDelayMs: 1000,
+                factor: 1,
+                jitter: 0,
+                isRetryable: (e) => !(e instanceof PermanentResolveError),
+                onRetry: async ({ attempt }) => {
+                    writeLogs([{ type: "info", message: `resolveStreamUrl [${videoId}] preview retrying attempt ${attempt + 1}...` }]);
+                    if (attempt >= 2) {
+                        await ytSession.invalidateAndEnsure();
+                    }
+                },
+            });
+        } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            writeLogs([{ type: "error", message: `resolveStreamUrl [${videoId}] preview path all ${maxAttempts} attempts failed` }]);
             return { url: null, error: lastError ?? msg };
         }
     }

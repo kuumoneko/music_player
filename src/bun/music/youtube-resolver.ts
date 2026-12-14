@@ -147,15 +147,8 @@ export class YoutubeResolver {
                 .filter((f: YTFormat) => (f.audioChannels ?? 0) > 0 && !f.width)
                 .sort((a: YTFormat, b: YTFormat) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0];
 
-            if (best) {
-                let url = best.url || "";
-                if (!url && (best.cipher || best.signatureCipher)) {
-                    const p = new URLSearchParams(best.cipher || best.signatureCipher || "");
-                    const baseUrl = p.get("url");
-                    const sp = p.get("sp") || "signature";
-                    const sig = p.get("s");
-                    if (baseUrl && sig) url = `${baseUrl}&${sp}=${sig}`;
-                }
+            if (best?.url) {
+                const url = best.url;
                 if (url) {
                     let contentLength: number | undefined;
                     if (best.contentLength) {
@@ -233,17 +226,7 @@ export class YoutubeResolver {
             .filter((f: YTFormat) => (f.audioChannels ?? 0) > 0 && !f.width)
             .sort((a: YTFormat, b: YTFormat) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0];
 
-        if (best) {
-            if (best.url) return best.url;
-            const cipher = best.cipher || best.signatureCipher;
-            if (cipher) {
-                const p = new URLSearchParams(cipher);
-                const baseUrl = p.get("url");
-                const sp = p.get("sp") || "signature";
-                const sig = p.get("s");
-                if (baseUrl && sig) return `${baseUrl}&${sp}=${sig}`;
-            }
-        }
+        if (best?.url) return best.url;
 
         if (vd?.isLive || vd?.isLiveContent) {
             const url = sd.hlsManifestUrl ?? sd.dashManifestUrl ?? null;
